@@ -25,6 +25,41 @@
 
 ---
 
+## Q7. 积分数据：会话日志里没有 `credit`，只能读别人的只读路由
+
+> 2026-11-17 追加。起因：要给 WorkBuddy 接入的模型显示积分消耗。
+
+**结论速览**
+
+| 问题 | 结论 |
+|---|---|
+| `assistant/message.usage` 里有 `credit` 吗 | **没有**。全量扫 168 个会话 / 15,912 条 `assistant/message`，`usage` 只有 token 三档（+ 偶尔 `reasoningTokens`），`credit` 键出现 **0 次** |
+| 真实扣费在哪 | 上游 SSE 最后一帧的 `usage.credit`；`dsh-connect-workbuddy` 用 `creditOfStream()` 正则扫流读它（【源码确认】`lib/index.js`） |
+| 那倍率从哪来 | 同插件的只读路由 `/plugins/dsh-connect-workbuddy/usage?region=cn`（`models[].creditMultiplier` + `promos[]`） |
+| 真实余额从哪来 | 同插件 `/plugins/dsh-connect-workbuddy/account-credits?region=cn`（每账号 `credits`） |
+| 宿主怎么访问自己的 HTTP 面 | `fetch(origin + path)`，origin 取 `ctx.get("webServer").getOrigin()`（【实测确认】本机 25358 端口下两条路由都回 200） |
+
+**为什么用 HTTP 而不是 `ctx.get('dsh-connect-workbuddy')`**
+
+没有这样的服务可注入：那个插件没有往 cordis 上注册 provider 服务，倍率与余额只暴露在它自己的
+HTTP 路由上。这两条路由是**只读 GET + 回环校验**，读它们不花积分（`usage?detail=fast` 甚至是
+纯本地状态，不碰上游；`account-credits` 是一次只读上游读）。
+
+**踩坑记录**
+
+1. `Number(null) === 0`。把「倍率未知」直接喂进 `Number()` 会被算成「倍率 0 = 免费」——
+   于是「算不出」被画成了「不花钱」，而那正是最该被看见的一轮。现在先挡空值再 `Number()`，
+   并有回归测试钉住。
+2. `selectPromoMultiplier` 的 `discount.multiplier` 是**替换值**，不是比例系数；且只有
+   `displayMode` 为 `replace`/`strikethrough` **且** 绝对窗口与每日时段都成立时才替换。
+   真实目录里 DeepSeek 系的「夜间折扣」只有 `badge`、没有 `discount`，所以它**永远**是原价。
+3. `usage?detail=fast` 会整块省略实时数字（`credits` / `checkin` / `credentialRejected`），
+   只给本地状态；要余额必须走 `account-credits`（或 `detail=full`，但那更慢）。
+4. 倍率不是绝对单价：同为 `0.11`，DeepSeek 系约 283 积分/(倍率×百万)，腾讯系约 23。
+   跨族换算会错一个数量级，所以默认系数只按本机主力家族标定，其余靠余额差校准**显示**偏差。
+
+---
+
 ## Q6（最高优先级）自定义 Session Projection：注册与读取
 
 ### Q6.1 客户端怎么读自定义投影？

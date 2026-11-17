@@ -2,7 +2,7 @@
 
 # dsh-faremeter — 给 AI 对话打表
 
-token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取按次计费（¥5/1000 次），一次不漏。每轮 · 每会话 · 每工作区，三处人民币金额。
+token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取按次计费（¥5/1000 次），一次不漏。**WorkBuddy 接入的模型另按积分计**。每轮 · 每会话 · 每工作区，人民币与积分并列显示。
 
 **简体中文** · [English](README_en.md)
 
@@ -11,7 +11,8 @@ token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取�
 ![DeepSeek API Pricing](https://img.shields.io/badge/DeepSeek-API_Pricing-4D6BFE)
 ![峰谷计价](https://img.shields.io/badge/%E5%B3%B0%E8%B0%B7%E8%AE%A1%E4%BB%B7-F59E0B)
 ![Search·Fetch 按次计费](https://img.shields.io/badge/Search%C2%B7Fetch_%E6%8C%89%E6%AC%A1%E8%AE%A1%E8%B4%B9-22C55E)
-![tests](https://img.shields.io/badge/tests-72_passed-2EA44F)
+![WorkBuddy 积分](https://img.shields.io/badge/WorkBuddy-%E7%A7%AF%E5%88%86-8B5CF6)
+![tests](https://img.shields.io/badge/tests-110_passed-2EA44F)
 ![License](https://img.shields.io/badge/license-MIT-8A8F98)
 
 <img src="assets/banner.png" alt="dsh-faremeter 宣传图：三个显示位与人民币金额" width="720">
@@ -22,9 +23,14 @@ token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取�
 
 | 位置 | 显示什么 |
 |---|---|
-| 每轮回答的操作行（token 用量胶囊右侧） | 这一轮花了多少 |
-| 输入框底部 dock（官方 stats 胶囊旁） | 本会话累计 / 全部会话累计 |
-| 侧边栏每个工作区行尾 | 该工作区（跨会话）累计 |
+| 每轮回答的操作行（token 用量胶囊右侧） | 这一轮花了多少（¥ 或 ✦ 积分） |
+| 输入框底部 dock（官方 stats 胶囊旁） | 本会话累计 / 全部会话累计（¥ 与 ✦ 并列） |
+| 侧边栏每个工作区行尾 | 该工作区（跨会话）累计（¥ 与 ✦ 并列） |
+
+**两种币种并列，互不折算**：`¥` = DeepSeek 官方人民币价，`✦` = WorkBuddy 积分。
+一个数字只有一种含义 —— 把积分折进人民币会得到一个既不是元也不是积分的量。
+
+## ① DeepSeek 官方价（人民币）
 
 金额按 **DeepSeek 官方 API 价格** 计算，分两块口径：
 
@@ -56,6 +62,74 @@ token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取�
 
 > 价表快照：token 价 2026-09-19 复核；Search/Fetch 价 2026-10-25（公告原文）。官方再次调价时，改 `lib/client.js` 与 `lib/cost-core.mjs` 两处的 `FLASH_PRICE` / `PRO_PRICE` / `WEB_REQUEST_UNITS`（两份实现由测试保持逐位一致）。
 
+## ② WorkBuddy 积分（✦）
+
+`dsh-connect-workbuddy` 接进来的模型（provider 为 `workbuddy` / `workbuddy-global`）
+扣的是 **积分**，不是人民币。本插件按 **provider 前缀**自动分流：workbuddy 的调用
+算积分，其余照旧算人民币 —— 同一个会话里两种混合也能各算各的。
+
+### 为什么是「估算」，以及估算有多准
+
+真实扣费只出现在上游 SSE 最后一帧的 `usage.credit` 里，**那个字段不落进 DSH 的会话
+日志**（本机实测 15,912 条 `assistant/message`，`usage` 只有 token 三档，一个 `credit`
+都没有）。所以每轮积分只能按上游公布的**积分倍率**（`creditMultiplier`）× token 折算。
+
+折算系数不是猜的，是 2026-11-17 用 `dsh-connect-workbuddy` 的 `/probe` 路由
+（它会发一条真实请求并把上游回的 `credit` 原样报出来）实测标定的：
+
+| 模型 | 倍率 | probe 输入 | 缓存 | 上游 `credit` | 反推「积分/(倍率×百万)」 |
+|---|---|---|---|---|---|
+| `deepseek-v4.1-flash` | 0.11 | 25,023 | 否 | 0.78 | **283** |
+| `deepseek-v4.1-flash` | 0.11 | ~25,000 | 命中 | 0.02 | 7.3（≈ 未命中的 1/39） |
+| `hy4std` | 0.29 | ~25,000 | 否 | 0.17 | 23 |
+| `hy4flash` | 0.03 | ~25,000 | 否 | 0.02 | 27 |
+
+两条硬结论，都写进了默认值：
+
+1. **倍率只是相对系数，不是绝对单价** —— 同为 0.11 的 DeepSeek 系比腾讯系贵约 11 倍。
+   默认系数按 DeepSeek 系标定（本机主力模型），别的模型族靠下面的**余额差校准**自动修正；
+2. **缓存命中档约为未命中档的 1/39**（官方 DeepSeek 价目表是 1/50，量级一致）。
+
+默认折算：
+
+```js
+// lib/credit-core.mjs 与 lib/client.js 各一份，测试钉住逐位一致
+CREDIT_RATE_DEFAULTS = {
+  missPerMultiplierMillion: 283.4,  // 积分 / (倍率 × 百万未命中 token)
+  hitToMissRatio: 1 / 39,           // 命中档 / 未命中档
+  outToMissRatio: 4                 // 输出档 / 未命中档
+};
+```
+
+### 校准：拿真实余额证明估算偏了多少
+
+宿主每 2 分钟读一次 `dsh-connect-workbuddy` 的两个**只读**路由：
+
+| 路由 | 取什么 |
+|---|---|
+| `/plugins/dsh-connect-workbuddy/usage?region=cn` | 模型目录与每个模型的积分倍率（含此刻生效的促销折扣） |
+| `/plugins/dsh-connect-workbuddy/account-credits?region=cn` | 账号真实余额 |
+
+第一次读到余额时记一条**基线**，之后每次读到的余额与之相减，得到「观测窗口内真实扣了多少」。
+把它和窗口内的估算积分一比，就是校准系数；底部胶囊面板里直接写出偏差方向：
+
+- `估算误差很小（真实 / 估算 ≈ 0.97）`
+- `实际扣得更多（真实 / 估算 ≈ 2.3）`
+- `实际扣得更少（真实 / 估算 ≈ 0.5）`
+
+**三条前提不成立时不给系数**（面板上就没有那一行）：没有基线、余额没减少、估算为 0。
+拿不出证据就别编一个 1.0 —— 那会让人以为「已经校准过了」。
+
+> ⚠️ 校准的已知边界：观测窗口内你在 **WorkBuddy 客户端里也用了同一个账号**，那部分
+> 花费会混进差额里，让系数偏大。这不是能靠日志区分的东西，所以面板里明写了这句。
+
+### 失败姿态
+
+- 目录读不到 → 倍率表为空 → 每轮显示 `✦—`（**不是 0**）：算不出与不花钱是两件事；
+- 余额读不到 → 只是没有校准行，估算照常；
+- WorkBuddy 整个没装 / 没登录 → 积分块 `available:false`，人民币账本**完全不受影响**；
+- 模型不在目录里（上游下架了，或用了别名）→ 该调用记进 `creditUnpriced`，面板显示「N 次调用未计入」。
+
 ---
 
 ## 界面
@@ -76,7 +150,8 @@ token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取�
 ```
 
 - 每轮胶囊高峰时段带 `▲` 角标；点开是完整明细（模型、时段、缓存命中率、三档单价、分项与合计；本轮有搜索/抓取时另有按次行）。
-- 底部累计胶囊点开显示：本会话 / 本工作区 / 全部会话 / 搜索与抓取分项 / 账本扫描状态。
+- **WorkBuddy 的轮次换成 `✦` 胶囊**：明细里写倍率、折算系数与三档分项，末行注明「按倍率估算，真实扣费以 WorkBuddy 账单为准」。
+- 底部累计胶囊点开显示：本会话 / 本工作区 / 全部会话 / **积分分项与 WorkBuddy 余额 / 校准偏差** / 搜索与抓取分项 / 账本扫描状态。
 - 工作区金额用 `pointer-events:none`，不会拦截整行的折叠点击。
 - 卸载插件后 DOM 完全还原，不留残余节点。
 
@@ -84,10 +159,11 @@ token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取�
 
 | 数字 | 数据来源 | 覆盖范围 |
 |---|---|---|
-| 每轮金额 | 客户端：`useChat` → `turn-tail` 节点的 `tokenUsage` | 当前已加载的轮次 |
+| 每轮金额 / 积分 | 客户端：`useChat` → `turn-tail` 节点的 `tokenUsage` + `routes[].provider`；倍率来自账本快照 | 当前已加载的轮次 |
 | 本会话 / 全部 / 工作区 | 宿主：扫描 `~/.dsh/sessions` 全部会话日志 | **包含安装插件之前的历史会话** |
+| 积分校准 | 宿主：`dsh-connect-workbuddy` 的只读目录与余额路由 | 本插件启动后的观测窗口 |
 
-宿主账本以**会话日志文件为唯一事实源**：DSH 实时落盘，所以文件内容就是最新真相；插件每 15 秒增量重扫（只重扫 mtime/size 变化的文件），首次全量扫描在启动 1.2 秒后异步分片进行（实测本机 52 个会话 / 约 30MB 压缩日志 → **1.8 秒**）。
+宿主账本以**会话日志文件为唯一事实源**：DSH 实时落盘，所以文件内容就是最新真相；插件每 15 秒增量重扫（只重扫 mtime/size 变化的文件），首次全量扫描在启动 1.2 秒后异步分片进行（实测本机 168 个会话 / 约 100MB 压缩日志 → **4.7 秒**）。倍率表变化时全部文件缓存失效并重算 —— 文件没变，但「那次调用值多少积分」的结论变了。
 
 会话日志是「每行一条 JSON、每行单独压成一个 zstd 帧」的多帧格式，`zstdDecompressSync` 只解第一帧。`lib/session-scan.mjs` 移植了官方 `dsh-session-persistence-jsonl` 的帧扫描逻辑（纯 JS、不碰 Node 私有 API）来逐帧解压。
 
@@ -101,8 +177,10 @@ token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取�
 - **峰谷按该轮请求时刻判定**（取该轮 ending 时间），并先换算到 UTC+8 再比较——不会因为宿主机时区不同而算错。
 - **Search/Fetch 按成功请求次数计费**（每次 ¥0.005，不分峰谷），带生效线闸门：以请求发起时刻与北京 2026-11-01 00:00 比较，之前的调用免费；失败请求（结果带 `isError`/`error`）与未出结果的调用不计。
 - **Search 的「请求次数」= 子查询数**：一次 `web_search` 调用的 `queries` 数组有多长就发几次请求（与宿主日志里 `web/deepseek-search-llm-request` 事件数实测一致）；客户端看不到该事件，所以两边统一按子查询数计，请求事件数留作 live-ledger 的交叉核对。
-- **金额用整数定标累加**：内部以 `1e-8 元` 为单位整数相加（`tokens × 价格 × 100`），只在展示时换算，避免浮点漂移导致「合计 ≠ 各项之和」。Search/Fetch 同样走整数定标（每次 500,000 units）。
+- **金额用整数定标累加**：内部以 `1e-8 元` 为单位整数相加（`tokens × 价格 × 100`），只在展示时换算，避免浮点漂移导致「合计 ≠ 各项之和」。Search/Fetch 同样走整数定标（每次 500,000 units）。积分另用 `1e-6 积分` 定标（`creditUnits`），两套账**绝不相加**。
 - **判不出的模型按 Flash 价估算**，并在面板里明确写出提示，不假装精确。
+- **按 provider 分流**：`provider` 以 `workbuddy` 开头的一律走积分，其余走人民币；混在一个会话里也各算各的。判据是前缀而不是白名单 —— 将来多一个区域不该静默掉回人民币计价。
+- **promo 折扣按「此刻生效」替换倍率**：目录里 `promos[].discount.multiplier` 只有在 `displayMode` 为 `replace`/`strikethrough` **且** 绝对窗口与每日时段都成立时才替换 —「夜间折扣」徽标在白天不折价（与上游客户端同一套判定）。
 
 ## 安装
 
@@ -138,8 +216,9 @@ pwsh -File install-profile.ps1 -Uninstall
 |---|---|
 | 插槽 | `conversation.chat.assistant-actions`（list，session 作用域，`order: 20`） |
 | 条目 id | `faremeter` |
-| 数据来源 | slot 标准 props 的 `useChat` → `turn-tail` 节点的 `data.tokenUsage` / `data.closing.time` |
+| 数据来源 | slot 标准 props 的 `useChat` → `turn-tail` 节点的 `data.tokenUsage`（含 `routes[].provider`）/ `data.closing.time` |
 | 注入服务 | 只有 `slots` |
+| 外部只读依赖 | `dsh-connect-workbuddy` 的 `/plugins/dsh-connect-workbuddy/{usage,account-credits}`（可选；没装就没有积分） |
 
 胶囊的落点：先渲染一个不可见锚点拿到自己在官方操作行里的位置，再从锚点向上找 `[data-clock="end"]`（已完成轮次的操作行），取其最后一个子节点（装着用量胶囊与时钟的 `span`），用 `ReactDOM.createPortal` 把胶囊渲染到一个插在「用量胶囊之后、时钟之前」的容器里。
 
@@ -186,6 +265,23 @@ __DSH_FAREMETER__
 | `placements` | `endInfo:false` = 没找到「用量胶囊之后」的落点，此时胶囊会回落到操作行原位 |
 | `notes[0].nodeStore` | 宿主 `snapshot.nodes` 的实际能力（`hasValues` / `hasForEach`…） |
 
+积分显示不对时，先看 `/faremeter/summary` 的 `credits` 块：
+
+```powershell
+(Invoke-WebRequest http://127.0.0.1:<端口>/faremeter/summary -UseBasicParsing).Content |
+  ConvertFrom-Json | Select-Object -ExpandProperty credits
+```
+
+| 字段 | 看什么 |
+|---|---|
+| `ratesSource` | `catalog` = 已从 WorkBuddy 读到倍率；`none`/`empty` = 还没读到（WorkBuddy 未装 / 未登录 / 启动中） |
+| `rates` | 倍率表；模型不在里面 → 那一轮显示 `✦—` |
+| `balance` | `null` = 读不到余额（不影响估算，只是没有校准） |
+| `calibration` | `null` = 拿不出证据（没有基线 / 余额没减少 / 估算为 0） |
+| `error` | 上游读失败的原因 |
+
+也可以离线跑一次：`node test/credit-live.mjs`（读本机 DSH 的两个 WorkBuddy 路由 + 真实会话日志）。
+
 注意：DevTools 会拦截「粘贴」，手打不受影响。
 
 ## 改价
@@ -199,9 +295,25 @@ var PRICING = { "deepseek-flash": FLASH_PRICE, ... };
 // Search / Fetch 按次计费（每次成功请求的 units；¥5/1000 次 = 500,000）
 var WEB_REQUEST_UNITS = 500000;
 var WEB_BILLING_EFFECTIVE_MS = Date.UTC(2026, 10, 1) - 8 * 3600000;  // 北京 2026-11-01 00:00
+// WorkBuddy 积分折算（与 lib/credit-core.mjs 同值）
+var CREDIT_RATE_DEFAULTS = { missPerMultiplierMillion: 283.4, hitToMissRatio: 1 / 39, outToMissRatio: 4 };
 ```
 
-`lib/cost-core.mjs` 里有同名常量，两处必须一起改（`test/cost-core.test.mjs` 会抓）。改完重开 DSH Desktop 生效。
+`lib/cost-core.mjs` 里有同名常量，两处必须一起改（`test/cost-core.test.mjs` 会抓）。**积分折算系数**同理：`lib/credit-core.mjs` 的 `CREDIT_RATE_DEFAULTS` 与 `lib/client.js` 里的同名常量必须一致。改完重开 DSH Desktop 生效。
+
+**要重新标定积分系数**（换了模型族、或份额与余额对不上）：
+
+```powershell
+# 1. 让宿主回一次真实 credit：WorkBuddy 的 probe 会发一条 25k token 的真实请求
+$body = '{"modelIds":["deepseek-v4.1-flash"]}'
+Invoke-WebRequest "http://127.0.0.1:<端口>/plugins/dsh-connect-workbuddy/probe?region=cn" `
+  -Method POST -Body $body -ContentType application/json -UseBasicParsing | Select-Object -Expand Content
+#    → {"results":[{"outcome":"ok","message":"credit 0.78"}]}    ← 未命中（首次）
+#    → {"results":[{"outcome":"ok","message":"credit 0.02"}]}    ← 命中（再跑一次）
+
+# 2. 系数 = credit / (倍率 × 输入 token / 1e6)
+#    0.78 / (0.11 × 25023 / 1e6) ≈ 283.4  → 写进 missPerMultiplierMillion
+```
 
 **每年 11 月**国务院公布次年节假日安排后，需要把新年份的放假日补进 `HOLIDAY_VALLEY`，否则新年度的法定节假日会被按高峰价算（每个假日每天贵一倍）。漏补时面板会提示「节假日表尚未覆盖本年度」。
 
@@ -209,26 +321,32 @@ var WEB_BILLING_EFFECTIVE_MS = Date.UTC(2026, 10, 1) - 8 * 3600000;  // 北京 2
 
 - **每轮金额按该轮结束时刻判定峰谷**（一轮通常几分钟内结束，跨边界极少）；**宿主账本按每次 `assistant/message` 的 `time` 逐次计价**，所以会话/工作区累计比单轮金额更准。
 - **一轮内切换过模型**时，客户端 `tokenUsage` 只有整轮汇总，单轮金额按第一个模型估算（面板会注明）；宿主账本按每次调用的真实模型计价。
+- **WorkBuddy 积分是估算值**：真实 `credit` 不落日志（见上文「为什么是估算」）。倍率来自上游目录，折算系数按 DeepSeek 系标定；别的模型族会偏，靠余额差校准把偏差显示出来，但**不会自动改写系数**。
+- **积分校准会被同账号的其它花费污染**：观测窗口内你在 WorkBuddy 客户端里用过同一账号，那部分也扣积分，差额里分不出来。
+- **模型不在倍率目录里时显示 `✦—`**：上游下架 / 换名 / 用了别名都会这样。面板会写「N 次调用未计入」，而不是把它们按 0 算。
 - **Search/Fetch 的「成功」是日志近似**：官方只说按成功请求计费，但日志里没有逐请求的成败记录——Fetch 用 `tool/result` 的 `isError`/`error` 判定（与官方 client-ui-chat 的失败语义一致）；Search 一次调用成功即计全部子查询。子查询被服务端内部重试的情况不可见，可能略少算。
+- **`web_search` 有两条执行路径**（2026-11-17 实测澄清）：走 DeepSeek 服务端搜索工具时**不产生** `web/deepseek-search-llm-request` 事件；走本地 LLM 代打时每个子查询一条。两者都真的向 Search API 发了请求、都按次付费，但只有后者在日志里看得见 —— 所以「子查询数 == 请求事件数」这个断言**本来就不该成立**（旧版 live-ledger 正是在这里报假警报，已修）。
 - **子代理（subagent）内部发起的 web_search / web_fetch** 若以 subCall 形式记录，暂不计入（主调用与子调用在日志里形状不同，客户端也看不到别的工作区的节点）。
 - **工作区金额依赖 `data-row-key="workspace:<id>"` 这个官方内部属性**。它是「没有工作区行级插槽」时的唯一稳定锚点：官方改版导致锚点失效时会**静默不显示**（fail-open），不会破坏侧边栏。
 - **单列表 / 搜索态 / 窄栏**下侧边栏不渲染工作区分组，此时不显示工作区金额，属预期行为。
-- 金额是**按官方价目表推算的账面值**，不是账单；实际扣费以 DeepSeek 账单为准。
+- 金额是**按官方价目表推算的账面值**，积分是**按上游倍率推算的估算值**，都不是账单；实际扣费以 DeepSeek / WorkBuddy 账单为准。
 
 ## 测试
 
 ```powershell
 npm test                 # 四组测试：计价核心一致性 / 会话扫描与账本 / 客户端 / 宿主路由
-node test/live-ledger.mjs --limit 5   # 用本机真实会话冒烟，打印工作区排行、Search/Fetch 口径交叉核对与自洽检查
+node test/live-ledger.mjs --limit 5 --rates '{"workbuddy:deepseek-v4.1-flash":0.11}'
+                         # 用本机真实会话冒烟：人民币与积分两套口径、聚合自洽、Search/Fetch 交叉核对
+node test/credit-live.mjs # 端到端：读本机 WorkBuddy 目录与余额，对照真实会话的积分估算
 python test/expected_cost.py --check  # 42 个独立基准向量
 ```
 
 | 测试 | 锁定什么 |
 |---|---|
-| `test/cost-core.test.mjs` | 宿主与客户端**两份计价实现**用同一批向量逐位一致（防止「每轮金额加起来 ≠ 会话总额」），并钉住 Search/Fetch 常量、生效线与按次计费 |
-| `test/session-scan.test.mjs` | zstd 多帧扫描、坏帧容错、同 (turn,step) 替换、`llm/retry-started` 累加、Search/Fetch 计次（成功/失败/生效线/子查询）、账本聚合与增量重扫 |
-| `test/client.test.mjs` | DOM 定位、组件真跑、底部累计胶囊、工作区行注入、两个插槽注册 |
-| `test/host.test.mjs` | 路由注册、回环校验、方法限制、JSON 形状与三种口径自洽 |
+| `test/cost-core.test.mjs` | 宿主与客户端**两份计价实现**用同一批向量逐位一致（防止「每轮金额加起来 ≠ 会话总额」），并钉住 Search/Fetch 常量、生效线与按次计费；**积分**的两份实现同样逐位一致，含「倍率未知 ≠ 倍率为 0」这条最容易犯的错 |
+| `test/session-scan.test.mjs` | zstd 多帧扫描、坏帧容错、同 (turn,step) 替换、`llm/retry-started` 累加、Search/Fetch 计次（成功/失败/生效线/子查询）、按 provider 分流（workbuddy 只进积分）、倍率变化后历史重算、账本聚合与增量重扫 |
+| `test/client.test.mjs` | DOM 定位、组件真跑、底部累计胶囊、工作区行注入、两个插槽注册；**积分胶囊用 ✦ 而非 ¥、倍率未知显示 —、面板解释倍率与系数、侧边栏两种币种并列** |
+| `test/host.test.mjs` | 路由注册、回环校验、方法限制、JSON 形状与三种口径自洽；**积分链路**（读目录/余额、建立基线、上游全挂时降级为可用=false 且人民币账本不受影响） |
 | `test/expected_cost.py` | 与 JS 独立的 Python 实现，生成 42 个基准向量 |
 
 `test/vectors.json` 的 42 个向量覆盖峰谷边界 8 个时刻、周末 / 法定节假日 / 调休上班周六、UTC 与其他偏移的时区换算、各类 token 组合、大数与小数值。JS 侧用 `1e-9` 容差与之对照——两套实现独立得出同一结果，才算可信。
@@ -238,15 +356,17 @@ python test/expected_cost.py --check  # 42 个独立基准向量
 ## 目录
 
 ```
-lib/index.js        宿主：cordis 条目 + 只读账本路由 + 工作区 id 映射
-lib/ledger.mjs      账本：扫描会话、增量重扫、按会话/工作区聚合
-lib/session-scan.mjs 会话日志：zstd 多帧扫描与逐帧解压、事件折叠
-lib/cost-core.mjs   计价核心（宿主侧，与客户端实现由测试钉住一致）
-lib/client.js       客户端：每轮胶囊 / 底部累计 / 工作区金额注入
+lib/index.js        宿主：cordis 条目 + 只读账本路由 + 工作区 id 映射 + 积分同步与校准
+lib/ledger.mjs      账本：扫描会话、增量重扫、按会话/工作区聚合（人民币与积分两条账）
+lib/session-scan.mjs 会话日志：zstd 多帧扫描与逐帧解压、事件折叠、按 provider 分流
+lib/cost-core.mjs   人民币计价核心（宿主侧，与客户端实现由测试钉住一致）
+lib/credit-core.mjs 积分计价核心：倍率表、促销折扣、折算系数与格式化（宿主侧）
+lib/client.js       客户端：每轮胶囊 / 底部累计 / 工作区金额注入（¥ 与 ✦ 两种口径）
 cordis.patch.yml    bundle patch
 install-profile.ps1 安装器
-test/               四组测试 + 离线测试台 + 独立基准向量（Python）
+test/               四组测试 + 离线测试台 + 独立基准向量（Python）+ 两个真实数据冒烟脚本
 docs/pricing-notes.md  价格与峰谷规则的核实记录（含可信度分级与来源）
 docs/host-api-notes.md 宿主 API 调研（账本/路由/工作区归属）
 docs/workspace-ui-notes.md 工作区 UI 插入点调研（锚点与降级阶梯）
+docs/credit-notes.md   WorkBuddy 积分的标定证据：probe 实测、系数反推与校准边界
 ```

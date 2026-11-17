@@ -467,6 +467,9 @@ function mountPill(options) {
   const useChat = opts.noChat === true
     ? undefined
     : (selector) => selector(opts.snapshot || (data ? snapshotWith(data) : { nodes: new Map() }));
+  // 积分倍率走模块级共享状态：测试直接发布一份再挂载，避免依赖轮询。
+  if (opts.creditRates) I.publishCreditRates({ rates: opts.creditRates });
+  else I.publishCreditRates({ rates: {} });
   bundle.react.mount(
     I.TurnCostAction,
     { messageId: opts.messageId || "m1", useChat },
@@ -813,7 +816,273 @@ test("组件：账本取不到时不渲染空胶囊", async () => {
   }
 });
 
-/* ══════════════════ 6. 接线 ══════════════════ */
+/* ══════════════════ 6. WorkBuddy 积分 ══════════════════ */
+
+/** 一条 workbuddy 轮次的 turn-tail 数据。 */
+function workbuddyTurnTail(overrides) {
+  const data = turnTailData();
+  data.tokenUsage = {
+    uncachedInputTokens: 297_069,
+    cacheReadTokens: 13_251_584,
+    outputTokens: 79_318,
+    totalTokens: 13_627_971,
+    routes: [{ provider: "workbuddy", model: "deepseek-v4.1-flash" }]
+  };
+  if (overrides && overrides.tokenUsage) data.tokenUsage = Object.assign({}, data.tokenUsage, overrides.tokenUsage);
+  if (overrides && overrides.routes) data.tokenUsage.routes = overrides.routes;
+  return data;
+}
+
+test("积分：provider 判定（前缀识别，含国际版）", () => {
+  eq(I.isWorkbuddyProvider("workbuddy"), true);
+  eq(I.isWorkbuddyProvider("workbuddy-global"), true);
+  eq(I.isWorkbuddyProvider("WORKBUDDY"), true);
+  eq(I.isWorkbuddyProvider("deepseek-official"), false);
+  eq(I.isWorkbuddyProvider(""), false);
+  eq(I.isWorkbuddyProvider(null), false);
+});
+
+test("积分：computeCreditCost 按倍率估算，倍率未知不猜", () => {
+  const usage = { uncachedInputTokens: 1_000_000 };
+  const priced = I.computeCreditCost(usage, 0.11);
+  eq(priced.priced, true);
+  eq(priced.units, Math.round(1_000_000 * 0.11 * 283.4 / 1e6 * 1e6), "1M × 0.11 × 283.4");
+  eq(priced.credits, 31.174);
+
+  for (const bad of [null, undefined, NaN]) {
+    const unpriced = I.computeCreditCost(usage, bad);
+    eq(unpriced.priced, false, `倍率 ${String(bad)} 应未定价`);
+    eq(unpriced.credits, 0);
+  }
+  // 倍率 0 = 确实免费，与「算不出」不是一回事
+  const free = I.computeCreditCost(usage, 0);
+  eq(free.priced, true);
+  eq(free.credits, 0);
+});
+
+test("积分：workbuddy 轮次走积分口径，人民币为 0", () => {
+  const record = I.describeTurn(workbuddyTurnTail(), null, { "workbuddy:deepseek-v4.1-flash": 0.11 });
+  eq(record.provider, "workbuddy");
+  const cost = I.computeCostRecord(record);
+  eq(cost.currency, "CREDIT");
+  eq(cost.cost, 0, "人民币必须为 0，不掺积分");
+  ok(cost.credit.priced, "应能估出积分");
+  ok(cost.credit.credits > 0);
+  eq(cost.priceKey, "deepseek-v4.1-flash");
+});
+
+test("积分：非 workbuddy 轮次仍走人民币，行为不变", () => {
+  const record = I.describeTurn(turnTailData(), null, {});
+  const cost = I.computeCostRecord(record);
+  eq(cost.currency, "CNY");
+  eq(cost.credit, null);
+  eq(Math.round(cost.cost * 1e8), 92_000_000, "与之前完全一致");
+});
+
+test("积分：workbuddy 轮次不计 Search/Fetch 按次费", () => {
+  const record = I.describeTurn(workbuddyTurnTail(), { search: 2, fetch: 1 }, { "workbuddy:deepseek-v4.1-flash": 0.11 });
+  const cost = I.computeCostRecord(record);
+  eq(cost.web.units, 0, "官方 Search/Fetch 是人民币侧能力");
+  eq(cost.web.search, 0);
+  eq(cost.cost, 0);
+});
+
+test("积分：胶囊用 ✦ 前缀显示积分，不是 ¥", async () => {
+  const data = workbuddyTurnTail();
+  const mounted = mountPill({ data, creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11 } });
+  await settle(4);
+  const trigger = mounted.getTrigger();
+  ok(trigger, "应渲染胶囊");
+  eq(trigger.getAttribute("data-faremeter-currency"), "credit");
+  ok(trigger.textContent.indexOf("✦") === 0, `应以 ✦ 开头，实际 ${JSON.stringify(trigger.textContent)}`);
+  ok(trigger.textContent.indexOf("¥") < 0, "不应出现人民币符号");
+});
+
+test("积分：倍率未知时显示破折号而不是 0", async () => {
+  const data = workbuddyTurnTail();
+  const mounted = mountPill({ data, creditRates: {} });
+  await settle(4);
+  const trigger = mounted.getTrigger();
+  ok(trigger, "仍应渲染（好让用户看见「这一轮算不出」）");
+  ok(trigger.textContent.indexOf("—") >= 0, `应显示 — 而不是 0，实际 ${JSON.stringify(trigger.textContent)}`);
+  ok(trigger.textContent.indexOf("0") < 0, "绝不能显示成一个 0（那会被读成「没花钱」）");
+});
+
+test("积分：明细面板解释倍率、系数与分项", async () => {
+  const data = workbuddyTurnTail();
+  const mounted = mountPill({ data, creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11 } });
+  await settle(4);
+  mounted.getTrigger().handlers.onClick({ stopPropagation() {} });
+  await settle(4);
+
+  const details = findNode(doc.body, (node) => node.getAttribute && node.getAttribute("data-faremeter-details") === "1");
+  ok(details, "应有明细面板");
+  const texts = [];
+  walk(details, (node) => {
+    if (node.tagName === "DT" || node.tagName === "DD") texts.push(node.textContent);
+  });
+  const joined = texts.join("|");
+  ok(joined.indexOf("积分倍率") >= 0, "应写倍率");
+  ok(joined.indexOf("×0.11") >= 0, `应显示 ×0.11，实际 ${joined}`);
+  ok(joined.indexOf("WorkBuddy 积分") >= 0, "应写明计费口径");
+  ok(joined.indexOf("折算系数") >= 0, "应写折算系数");
+  ok(joined.indexOf("积分") >= 0);
+
+  const total = findNode(doc.body, (node) => node.getAttribute && node.getAttribute("data-faremeter-total") === "1");
+  ok(total, "应有合计");
+  ok(total.textContent.indexOf("积分") >= 0, "合计应带积分单位");
+});
+
+test("积分：倍率未知时面板明确说「不在目录里」，不只是留空", async () => {
+  const mounted = mountPill({ data: workbuddyTurnTail(), creditRates: {} });
+  await settle(4);
+  mounted.getTrigger().handlers.onClick({ stopPropagation() {} });
+  await settle(4);
+  const note = findNode(doc.body, (node) => (node.className || "").indexOf("dtc-panel-note") >= 0);
+  ok(note, "应有提示");
+  ok(note.textContent.indexOf("倍率目录") >= 0, `应说明目录里没有这个模型，实际 ${JSON.stringify(note.textContent)}`);
+});
+
+test("积分：取数辅助函数（会话 / 全部 / 工作区）", () => {
+  const summary = {
+    creditUnits: 31_174_000,       // 31.174 积分
+    sessions: {
+      "s1": { creditUnits: 5_000_000, creditUnpriced: 0 },
+      "s2": { creditUnits: 0 }
+    },
+    workspaces: { "E:\\wsA": { creditUnits: 12_000_000 } },
+    byWorkspaceId: { wsA: { creditUnits: 3_000_000 } }
+  };
+  eq(I.sessionCreditsOf(summary, "s1"), 5);
+  eq(I.sessionCreditsOf(summary, "s2"), null, "0 积分按「不显示」处理");
+  eq(I.sessionCreditsOf(summary, "missing"), null);
+  eq(I.sessionCreditsOf(null, "s1"), null);
+  eq(I.totalCreditsOf(summary), 31.174);
+  eq(I.totalCreditsOf({ creditUnits: 0 }), null);
+  eq(I.creditsToCredits(summary, "E:\\wsA"), 12);
+  eq(I.creditsToCredits(summary, "E:\\nope"), null);
+  eq(I.workspaceCreditsById(summary, "wsA"), 3);
+  eq(I.workspaceCreditsById(summary, "wsB"), null);
+  eq(I.formatCreditUnits(null), null);
+  eq(I.formatCreditUnits(31.174), "31.17");
+});
+
+test("组件：底部胶囊在有积分时并列显示 ¥ 与 ✦", async () => {
+  const summary = {
+    version: 1,
+    total: 9_000_000_000,
+    creditUnits: 31_174_000,
+    complete: true,
+    files: 3,
+    sessions: { "sess-c": { units: 1_500_000_000, creditUnits: 5_000_000, cwd: "E:\\wsA", turns: 3 } },
+    workspaces: { "E:\\wsA": { units: 4_000_000_000, creditUnits: 12_000_000, sessions: 1, turns: 3 } },
+    byWorkspaceId: {},
+    credits: {
+      balance: { credits: 1415.11, at: Date.now(), accountId: "acc" },
+      calibration: { spent: 2.91, estimated: 3.1, factor: 0.94, direction: "close", sinceAt: 1, untilAt: 2, accountId: "acc" }
+    }
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(summary) });
+  I.__resetLedgerCache();
+  const host = doc.createElement("div");
+  doc.documentElement.appendChild(host);
+  try {
+    bundle.react.mount(I.TurnCostTotal, { sessionId: "sess-c", useWorkspaces: (selector) => selector({ workspaces: [] }) }, host);
+    await settle(6);
+
+    const pill = findNode(host, (node) => (node.className || "").indexOf("dtc-dock-pill") >= 0);
+    ok(pill, "应渲染底部胶囊");
+    ok(pill.textContent.indexOf("¥15.00") >= 0, `应保留人民币，实际 ${JSON.stringify(pill.textContent)}`);
+    ok(pill.textContent.indexOf("✦5") >= 0, `应并列显示积分，实际 ${JSON.stringify(pill.textContent)}`);
+
+    pill.handlers.onClick();
+    await settle(6);
+    const details = findNode(doc.body, (node) => node.getAttribute && node.getAttribute("data-faremeter-summary") === "1");
+    ok(details, "应弹出分项面板");
+    const texts = [];
+    walk(details, (node) => {
+      if (node.tagName === "DT" || node.tagName === "DD") texts.push(node.textContent);
+    });
+    const joined = texts.join("|");
+    ok(joined.indexOf("积分·本会话") >= 0, `应有积分分项，实际 ${joined}`);
+    ok(joined.indexOf("WorkBuddy 余额") >= 0, "应显示余额");
+    ok(joined.indexOf("1415") >= 0, "余额数值");
+    ok(joined.indexOf("积分校准") >= 0, "应显示校准");
+  } finally {
+    bundle.react.unmount();
+    host.remove();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("组件：没有积分的账本不显示 ✦（不制造噪音）", async () => {
+  const summary = {
+    version: 1,
+    total: 9_000_000_000,
+    creditUnits: 0,
+    complete: true,
+    files: 2,
+    sessions: { "sess-m": { units: 1_500_000_000, cwd: "E:\\wsA", turns: 3 } },
+    workspaces: {},
+    byWorkspaceId: {}
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(summary) });
+  I.__resetLedgerCache();
+  const host = doc.createElement("div");
+  doc.documentElement.appendChild(host);
+  try {
+    bundle.react.mount(I.TurnCostTotal, { sessionId: "sess-m" }, host);
+    await settle(6);
+    const pill = findNode(host, (node) => (node.className || "").indexOf("dtc-dock-pill") >= 0);
+    ok(pill, "应渲染");
+    ok(pill.textContent.indexOf("✦") < 0, `纯人民币时不应出现积分符号，实际 ${JSON.stringify(pill.textContent)}`);
+    eq(pill.getAttribute("data-faremeter-currency"), "cny");
+  } finally {
+    bundle.react.unmount();
+    host.remove();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("侧边栏工作区：有积分时并列显示 ¥ 与 ✦", () => {
+  const container = doc.createElement("div");
+  doc.documentElement.appendChild(container);
+  const row = doc.createElement("div");
+  row.setAttribute("data-row-key", "workspace:wsMix");
+  container.appendChild(row);
+
+  const summary = {
+    byWorkspaceId: { wsMix: { units: 123_000_000, creditUnits: 31_174_000 } },
+    workspaces: {}
+  };
+  const painted = I.paintAllWorkspaces(summary);
+  eq(painted, 1);
+  const badge = findNode(row, (node) => node.getAttribute && node.getAttribute("data-dtc-ws") === "1");
+  ok(badge, "应写入徽标");
+  eq(badge.textContent, "¥1.23 · ✦31.17");
+  container.remove();
+});
+
+test("侧边栏工作区：只有积分没有人民币时也能显示", () => {
+  const container = doc.createElement("div");
+  doc.documentElement.appendChild(container);
+  const row = doc.createElement("div");
+  row.setAttribute("data-row-key", "workspace:wsCreditOnly");
+  container.appendChild(row);
+  const summary = {
+    byWorkspaceId: { wsCreditOnly: { units: 0, creditUnits: 5_000_000 } },
+    workspaces: {}
+  };
+  I.paintAllWorkspaces(summary);
+  const badge = findNode(row, (node) => node.getAttribute && node.getAttribute("data-dtc-ws") === "1");
+  ok(badge, "应写入徽标");
+  eq(badge.textContent, "✦5.00", "没有人民币时不该挂一个 ¥0 占位");
+  container.remove();
+});
+
+/* ══════════════════ 7. 接线 ══════════════════ */
 
 test("apply：注册每轮胶囊 + 底部累计两个插槽", () => {
   const registered = [];

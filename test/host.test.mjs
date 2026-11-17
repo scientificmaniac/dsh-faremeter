@@ -139,6 +139,181 @@ asyncTest("路由：HEAD 也返回 200（不写 body）", async () => {
   eq(response.status, 200);
 });
 
+asyncTest("路由：快照里带积分块（rates / balance / calibration / estimatedCredits）", async () => {
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const response = await callHandler(fake.routes[0], { host: "127.0.0.1:43120" });
+  eq(response.status, 200);
+  const body = JSON.parse(response.body);
+  ok(typeof body.creditUnits === "number", "应有总的积分 units");
+  ok(body.credits && typeof body.credits === "object", "应有 credits 块");
+  const credits = body.credits;
+  ok(typeof credits.rates === "object" && credits.rates !== null, "应有倍率表");
+  ok(typeof credits.ratesSource === "string", "应说明倍率来源");
+  ok(typeof credits.estimatedCredits === "number", "应给出估算积分");
+  ok("balance" in credits, "应有余额字段（拿不到时是 null，不是缺失）");
+  ok("calibration" in credits, "应有校准字段（拿不到证据时是 null）");
+  ok("available" in credits, "应说明积分显示是否可用");
+  // 积分与人民币各自独立：积分不出现在 total 里
+  const creditInMoney = Object.values(body.sessions).reduce((sum, entry) => sum + (entry.creditUnits || 0), 0);
+  eq(creditInMoney, body.creditUnits, "会话积分求和 = 总积分");
+  ok(body.total >= 0, "人民币总额仍是纯人民币");
+  // 工作区分桶也要带积分字段
+  for (const bucket of Object.values(body.workspaces)) {
+    ok(typeof bucket.creditUnits === "number", "工作区分桶应带 creditUnits");
+    ok(typeof bucket.creditCalls === "number", "工作区分桶应带 creditCalls");
+    ok(typeof bucket.creditUnpriced === "number", "工作区分桶应带 creditUnpriced");
+  }
+});
+
+/* ══════════ 积分链路：WorkBuddy 目录 / 余额 / 校准（假 fetch） ══════════ */
+
+/**
+ * 造一个只认识本插件两条外部路由的假 fetch。
+ *
+ * 重点不是「值对不对」，而是这条链路的**失败姿态**：
+ * 上游读不到时插件必须继续给出人民币账本、积分块降级为「不可用」，
+ * 而不是整条路由 500 或者把「算不出」写成 0。
+ *
+ * @param {{usage?: object, credits?: object, fail?: boolean}} plan
+ */
+function installFakeWorkbuddy(plan) {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    calls.push(target);
+    if (plan.fail === true) throw new Error("network down");
+    if (target.includes("/plugins/dsh-connect-workbuddy/usage")) {
+      return { ok: true, status: 200, json: async () => plan.usage || {} };
+    }
+    if (target.includes("/plugins/dsh-connect-workbuddy/account-credits")) {
+      return { ok: true, status: 200, json: async () => plan.credits || { accounts: [] } };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  return { calls, restore: () => { globalThis.fetch = original; } };
+}
+
+/** 造一个会把请求转发到已注册路由的假 ctx（webServer.getOrigin 指向它）。 */
+function createLiveCtx(origin) {
+  const routes = [];
+  const cleanups = [];
+  const ctx = {
+    logger: () => ({ info: () => {} }),
+    inject: (deps, callback) => {
+      callback({
+        webServer: {
+          getOrigin: () => origin,
+          register: (route) => { routes.push(route); return { dispose() {} }; }
+        }
+      });
+    },
+    get: (name) => (name === "webServer" ? { getOrigin: () => origin } : null),
+    effect: (fn) => {
+      const cleanup = fn();
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+      return () => {};
+    }
+  };
+  return { ctx, routes, cleanups };
+}
+
+asyncTest("积分链路：目录里的倍率被读进账本，余额被记成基线", async () => {
+  const now = Date.now();
+  const fakeWb = installFakeWorkbuddy({
+    usage: {
+      status: "signed-in",
+      models: [
+        { id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash", creditMultiplier: 0.11 },
+        { id: "glm-5.3", name: "GLM-5.3", creditMultiplier: 0.69 },
+        // 夜间折扣：此刻生效就替换倍率（这里让它不生效，避免时钟依赖）
+        {
+          id: "glm-5.2", name: "GLM-5.2", creditMultiplier: 0.79,
+          promos: [{
+            id: "night", source: "promotion", priority: 100,
+            schedule: { timezone: "Asia/Shanghai", daily: [{ start: "23:00", end: "23:01" }] },
+            discount: { multiplier: 0.5, displayMode: "strikethrough" }
+          }]
+        },
+        { id: "no-multiplier", name: "无倍率模型" }
+      ]
+    },
+    credits: { accounts: [{ id: "acc-live", accountName: "test", selected: true, credits: 1000.5 }] }
+  });
+  const live = createLiveCtx("http://127.0.0.1:65000");
+  try {
+    apply(live.ctx);
+    eq(live.routes.length, 1, "应注册路由");
+    // 首次同步延迟 4s，首次扫描 1.2s
+    await new Promise((resolve) => setTimeout(resolve, 5200));
+    ok(fakeWb.calls.some((url) => url.includes("/usage")), "应该读过目录");
+    ok(fakeWb.calls.some((url) => url.includes("account-credits")), "应该读过余额");
+
+    const response = await callHandler(live.routes[0], { host: "127.0.0.1:43120" });
+    eq(response.status, 200);
+    const body = JSON.parse(response.body);
+    eq(body.credits.ratesSource, "catalog", "倍率来自目录");
+    ok(Object.keys(body.credits.rates).length > 0, "倍率表非空");
+    eq(body.credits.rates["workbuddy:deepseek-v4.1-flash"], 0.11);
+    eq(body.credits.rates["workbuddy:glm-5.3"], 0.69);
+    eq(body.credits.rates["workbuddy:no-multiplier"], undefined, "没有倍率的模型不编一个");
+    eq(body.credits.available, true);
+    ok(body.credits.balance !== null, "应有余额");
+    eq(body.credits.balance.credits, 1000.5);
+    eq(body.credits.balance.accountId, "acc-live");
+    ok(body.credits.baseline !== null, "第一次读到余额就建立基线");
+    eq(body.credits.baseline.credits, 1000.5);
+    // 余额还没动过 → 拿不出证据时 calibration 必须是 null，不能编一个 1.0
+    eq(body.credits.calibration, null, "没有花费证据时不给校准系数");
+    void now;
+  } finally {
+    fakeWb.restore();
+    for (const cleanup of live.cleanups) {
+      try { cleanup(); } catch (error) { /* 忽略 */ }
+    }
+  }
+}, 15000);
+
+asyncTest("积分链路：WorkBuddy 读不到时降级，不影响人民币账本", async () => {
+  const fakeWb = installFakeWorkbuddy({ fail: true });
+  const live = createLiveCtx("http://127.0.0.1:65001");
+  try {
+    apply(live.ctx);
+    eq(live.routes.length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 5200));
+    const response = await callHandler(live.routes[0], { host: "127.0.0.1:43120" });
+    eq(response.status, 200, "上游全挂也必须是 200");
+    const body = JSON.parse(response.body);
+    ok(typeof body.total === "number", "人民币账本照常给出");
+    ok(body.sessions && typeof body.sessions === "object");
+    eq(body.credits.available, false, "积分不可用");
+    eq(body.credits.balance, null, "没有余额");
+    eq(body.credits.calibration, null, "没有校准");
+    eq(typeof body.credits.error, "string", "应记录失败原因，便于排查");
+    eq(body.creditUnits, 0, "没有倍率时积分为 0（而不是瞎猜）");
+  } finally {
+    fakeWb.restore();
+    for (const cleanup of live.cleanups) {
+      try { cleanup(); } catch (error) { /* 忽略 */ }
+    }
+  }
+}, 15000);
+
+asyncTest("积分链路：卸载时清掉积分同步定时器", async () => {
+  const fakeWb = installFakeWorkbuddy({ usage: { models: [] }, credits: { accounts: [] } });
+  const live = createLiveCtx("http://127.0.0.1:65002");
+  try {
+    apply(live.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 5200));
+    eq(typeof live.cleanups[0], "function", "应注册清理函数");
+    // 清理两次都不应抛（ctx.effect 的语义是可能被重复调用）
+    live.cleanups[0]();
+    live.cleanups[0]();
+  } finally {
+    fakeWb.restore();
+  }
+}, 15000);
+
 await (async () => {
   for (const [name, fn] of asyncTests) {
     try {

@@ -2,7 +2,7 @@
 
 # dsh-faremeter — A Fare Meter for AI Chats
 
-Token fares across the official tiers with peak/off-peak hours — and from Nov 1, 2026, per-request web Search/Fetch billing (¥5 per 1,000). Per turn · per session · per workspace, always in CNY.
+Token fares across the official tiers with peak/off-peak hours — from Nov 1, 2026, per-request web Search/Fetch billing (¥5 per 1,000) — and **WorkBuddy-attached models metered in credits (✦)**. Per turn · per session · per workspace, with CNY and credits side by side.
 
 [简体中文](README.md) · **English**
 
@@ -11,7 +11,8 @@ Token fares across the official tiers with peak/off-peak hours — and from Nov 
 ![DeepSeek API Pricing](https://img.shields.io/badge/DeepSeek-API_Pricing-4D6BFE)
 ![Peak/Off-peak](https://img.shields.io/badge/pricing-peak%2Foff--peak-F59E0B)
 ![Search·Fetch per-request](https://img.shields.io/badge/Search%C2%B7Fetch_per--request-22C55E)
-![tests](https://img.shields.io/badge/tests-72_passed-2EA44F)
+![WorkBuddy credits](https://img.shields.io/badge/WorkBuddy-credits-8B5CF6)
+![tests](https://img.shields.io/badge/tests-110_passed-2EA44F)
 ![License](https://img.shields.io/badge/license-MIT-8A8F98)
 
 <img src="assets/banner.png" alt="dsh-faremeter promo: three display surfaces with CNY amounts" width="720">
@@ -22,9 +23,13 @@ It displays costs in three places:
 
 | Location | What it shows |
 |---|---|
-| Action row of each assistant reply (next to the token-usage pill) | Cost of that turn |
-| Composer dock (next to the official stats pill) | This session / all sessions cumulative |
-| End of each workspace row in the sidebar | Cumulative per workspace (across sessions) |
+| Action row of each assistant reply (next to the token-usage pill) | Cost of that turn (¥ or ✦ credits) |
+| Composer dock (next to the official stats pill) | This session / all sessions cumulative (¥ and ✦ side by side) |
+| End of each workspace row in the sidebar | Cumulative per workspace (¥ and ✦ side by side) |
+
+**Two currencies side by side, never converted.** `¥` = DeepSeek's official CNY price; `✦` = WorkBuddy credits. One number, one meaning — folding credits into CNY would produce a quantity that is neither.
+
+## ① DeepSeek official prices (CNY)
 
 Amounts follow **DeepSeek's official API prices**, in two independent billing dimensions:
 
@@ -52,9 +57,76 @@ Current token prices (CNY per million tokens, `[off-peak, peak]`):
 | Search (server-side `web_search`) | per 1,000 successful requests | ¥5 |
 | Fetch (server-side `web_fetch`) | per 1,000 successful requests | ¥5 |
 
-How "one successful request" is determined from session logs: a `web_fetch` whose `tool/result` has no `isError`/`error` counts as one; a single `web_search` call with N sub-queries counts as N requests (verified on real logs: 35 calls / 59 sub-queries = 59 request events, an exact match). The effective-date gate uses the **request initiation time**.
+How "one successful request" is determined from session logs: a `web_fetch` whose `tool/result` has no `isError`/`error` counts as one; a single `web_search` call with N sub-queries counts as N requests. The effective-date gate uses the **request initiation time**.
+
+> ⚠️ `web_search` has **two execution paths** (measured 2026-11-17): when DeepSeek's server-side search tool handles it, **no** `web/deepseek-search-llm-request` event is written; when the harness drives a local LLM to search, each sub-query writes one. Both really do hit the Search API and are billed per request — only the second is visible in logs, so "sub-queries == request events" is **not** an invariant (an older version of `live-ledger` asserted it and reported a false alarm; fixed).
 
 > Price snapshot: token prices verified 2026-09-19; Search/Fetch prices from the official announcement of 2026-10-25. When DeepSeek adjusts prices again, update `FLASH_PRICE` / `PRO_PRICE` / `WEB_REQUEST_UNITS` in **both** `lib/client.js` and `lib/cost-core.mjs` (tests keep the two implementations bit-identical).
+
+## ② WorkBuddy credits (✦)
+
+Models attached through `dsh-connect-workbuddy` (provider `workbuddy` / `workbuddy-global`)
+are billed in **credits**, not CNY. This plugin splits on the **provider prefix**: workbuddy
+calls go to credits, everything else stays CNY — so a session that mixes both bills each
+side correctly.
+
+### Why it is an estimate, and how good the estimate is
+
+The real charge only ever appears in the upstream SSE's final frame as `usage.credit`, and
+**that field never lands in DSH's session logs** (measured here: 15,912 `assistant/message`
+events, `usage` carries only the three token buckets — zero `credit` keys). Per-turn credits
+therefore have to be derived from the upstream-published **credit multiplier**
+(`creditMultiplier`) × tokens.
+
+The conversion factor is not a guess. It was calibrated 2026-11-17 through
+`dsh-connect-workbuddy`'s `/probe` route, which sends one real request and relays the
+upstream's `credit` verbatim:
+
+| Model | Multiplier | Probe input | Cached | Upstream `credit` | Credits / (multiplier × 1M) |
+|---|---|---|---|---|---|
+| `deepseek-v4.1-flash` | 0.11 | 25,023 | no | 0.78 | **283** |
+| `deepseek-v4.1-flash` | 0.11 | ~25,000 | hit | 0.02 | 7.3 (≈ 1/39 of miss) |
+| `hy4std` | 0.29 | ~25,000 | no | 0.17 | 23 |
+| `hy4flash` | 0.03 | ~25,000 | no | 0.02 | 27 |
+
+Two hard facts, both baked into the defaults:
+
+1. **The multiplier is a relative coefficient, not an absolute unit price** — at the same
+   0.11, the DeepSeek family costs ~11× the Tencent family. The default factor is calibrated
+   on the DeepSeek family (this machine's daily driver); other families drift, which is what
+   the **balance-delta calibration** below is for.
+2. **A cache hit costs ~1/39 of a miss** (DeepSeek's own public table is 1/50 — same order).
+
+### Calibration: proving the estimate against a real balance
+
+Every 2 minutes the host reads two **read-only** routes of `dsh-connect-workbuddy`:
+the model catalog (multipliers, including currently-active promo discounts) and the account
+balance. The first balance reading becomes a **baseline**; each later reading is subtracted
+from it, giving "what was really spent inside this observation window". Divided by the
+window's estimated credits, that is the calibration factor, and the dock panel states the
+direction plainly:
+
+- `Estimate is close (real / estimated ≈ 0.97)`
+- `Actually charged more (real / estimated ≈ 2.3)`
+- `Actually charged less (real / estimated ≈ 0.5)`
+
+**No factor is shown unless all three hold**: a baseline exists, the balance actually
+dropped, and the estimate is non-zero. No evidence, no number — inventing a `1.0` would
+read as "already calibrated".
+
+> ⚠️ Known boundary: if you also used the **same account in the WorkBuddy client** during
+> the window, that spend lands in the delta and inflates the factor. It is not separable from
+> logs, so the panel says so instead of pretending otherwise.
+
+### Failure posture
+
+- Catalog unreadable → empty multiplier table → each turn shows `✦—` (**not** 0): "cannot
+  compute" and "cost nothing" are different claims.
+- Balance unreadable → no calibration row; estimation keeps working.
+- WorkBuddy absent / signed out → credits block reports `available:false`; the CNY ledger is
+  **completely unaffected**.
+- Model missing from the catalog → counted in `creditUnpriced`, panel shows "N calls not
+  included" rather than silently treating them as free.
 
 ---
 
@@ -76,7 +148,8 @@ Sidebar workspaces:
 ```
 
 - The per-turn pill shows a `▲` marker during peak hours; click it for the full breakdown (model, day-part, cache-hit ratio, the three unit prices, per-bucket amounts and total; turns with search/fetch get extra per-request rows).
-- The dock pill opens: this session / this workspace / all sessions / search & fetch breakdown / ledger scan status.
+- **WorkBuddy turns switch to a `✦` pill**: the panel lists the multiplier, the conversion factor and the three buckets, closing with "estimated from the upstream multiplier; the real charge is on your WorkBuddy bill".
+- The dock pill opens: this session / this workspace / all sessions / **credit breakdown and WorkBuddy balance / calibration drift** / search & fetch breakdown / ledger scan status.
 - Workspace amounts use `pointer-events:none`, so they never block the row's collapse/expand click.
 - Uninstalling the plugin fully restores the DOM — no leftover nodes.
 
@@ -84,10 +157,11 @@ Sidebar workspaces:
 
 | Number | Data source | Coverage |
 |---|---|---|
-| Per-turn amount | Client: `useChat` → `tokenUsage` of the `turn-tail` node | Turns currently loaded |
+| Per-turn amount / credits | Client: `useChat` → the `turn-tail` node's `tokenUsage` plus `routes[].provider`; multipliers come from the ledger snapshot | Turns currently loaded |
 | Session / all-time / workspace | Host: scans every session log under `~/.dsh/sessions` | **Includes historical sessions from before the plugin was installed** |
+| Credit calibration | Host: `dsh-connect-workbuddy`'s read-only catalog and balance routes | The observation window since this plugin started |
 
-The host ledger treats **session log files as the single source of truth**: DSH persists events in real time, so file contents are always current. The plugin re-scans incrementally every 15 seconds (only files whose mtime/size changed); the initial full scan runs asynchronously in slices 1.2 s after startup (measured on this machine: 52 sessions / ~30 MB of compressed logs → **1.8 s**).
+The host ledger treats **session log files as the single source of truth**: DSH persists events in real time, so file contents are always current. The plugin re-scans incrementally every 15 seconds (only files whose mtime/size changed); the initial full scan runs asynchronously in slices 1.2 s after startup (measured on this machine: 168 sessions / ~100 MB of compressed logs → **4.7 s**). When the multiplier table changes, every cached file is invalidated and re-scanned — the files did not change, but "what that call was worth" did.
 
 Session logs are a multi-frame format — one JSON object per line, each line compressed into its own zstd frame — and `zstdDecompressSync` only inflates the first frame. `lib/session-scan.mjs` ports the frame-scanning logic from the official `dsh-session-persistence-jsonl` package (pure JS, no Node private APIs) to decompress frame by frame.
 
@@ -101,8 +175,10 @@ Workspace attribution: the `cwd` in the `session` header event; the host then ma
 - **Peak/off-peak is judged at the turn's request time** (the turn's ending time), converted to UTC+8 before comparison — so a different host timezone can never skew the result.
 - **Search/Fetch is billed per successful request** (¥0.005 each, no peak/off-peak), gated by the effective date: the request initiation time is compared against Beijing 2026-11-01 00:00; earlier calls are free. Failed requests (results carrying `isError`/`error`) and calls without a result are not counted.
 - **A Search's "request count" = its sub-query count**: a `web_search` call issues one Search API request per entry in its `queries` array (measured to match the `web/deepseek-search-llm-request` event count in host logs exactly). The client cannot see those events, so both sides count sub-queries; the raw event count is kept as a live-ledger cross-check.
-- **Amounts accumulate in integer fixed-point**: internally everything sums as integers in units of 1e-8 CNY (`tokens × price × 100`), converted only for display — no floating-point drift, so "total = sum of parts" always holds. Search/Fetch uses the same scaling (500,000 units per request).
+- **Amounts accumulate in integer fixed-point**: internally everything sums as integers in units of 1e-8 CNY (`tokens × price × 100`), converted only for display — no floating-point drift, so "total = sum of parts" always holds. Search/Fetch uses the same scaling (500,000 units per request). Credits use their own scale (1e-6 credit, `creditUnits`); the two ledgers are **never added together**.
 - **Unrecognized models are estimated at Flash prices**, clearly stated in the panel — never pretending to be exact.
+- **Split on provider**: anything whose `provider` starts with `workbuddy` goes to credits, everything else to CNY; a session mixing both bills each side on its own. The test is a prefix rather than an allow-list, so a future region cannot silently fall back to CNY.
+- **Promo discounts replace the multiplier only while active**: a catalog `promos[].discount.multiplier` counts only when `displayMode` is `replace`/`strikethrough` **and** both its absolute window and its daily hours hold — a "night discount" badge does not discount during the day (same rule the upstream client uses).
 
 ## Install
 
@@ -138,8 +214,9 @@ The script: backs up the profile's `package.json` → adds a `link:` dependency 
 |---|---|
 | Slots | `conversation.chat.assistant-actions` (list, session scope, `order: 20`) |
 | Entry id | `faremeter` |
-| Data source | slot standard props' `useChat` → `turn-tail` node's `data.tokenUsage` / `data.closing.time` |
+| Data source | slot standard props' `useChat` → `turn-tail` node's `data.tokenUsage` (including `routes[].provider`) / `data.closing.time` |
 | Injected services | `slots` only |
+| External read-only dependency | `dsh-connect-workbuddy`'s `/plugins/dsh-connect-workbuddy/{usage,account-credits}` (optional; without it there are simply no credits) |
 
 Where the pill lands: it first renders an invisible anchor to learn its position inside the official action row, then walks up to `[data-clock="end"]` (the action row of a completed turn), takes that row's last child (the span holding the usage pill and clock), and portals the cost pill into a container inserted **after the usage pill, before the clock** via `ReactDOM.createPortal`.
 
@@ -182,6 +259,18 @@ It returns a diagnostics object:
 | `placements` | `endInfo:false` = the "after the usage pill" anchor wasn't found; the pill falls back to the action row's own position |
 | `notes[0].nodeStore` | actual capabilities of the host's `snapshot.nodes` (`hasValues` / `hasForEach`…) |
 
+When credits look wrong, check the `credits` block of `/faremeter/summary` first:
+
+| Field | What to look at |
+|---|---|
+| `ratesSource` | `catalog` = multipliers were read from WorkBuddy; `none`/`empty` = not yet (not installed / not signed in / still starting) |
+| `rates` | the multiplier table; a model absent from it shows `✦—` on that turn |
+| `balance` | `null` = balance unreadable (estimation still works, calibration does not) |
+| `calibration` | `null` = no evidence (no baseline / balance did not drop / estimate is zero) |
+| `error` | why the upstream read failed |
+
+Or run it offline once: `node test/credit-live.mjs` (reads this machine's two WorkBuddy routes plus real session logs).
+
 Note: DevTools blocks *pasting*; typing is unaffected.
 
 ## Changing prices
@@ -197,7 +286,21 @@ var WEB_REQUEST_UNITS = 500000;
 var WEB_BILLING_EFFECTIVE_MS = Date.UTC(2026, 10, 1) - 8 * 3600000;  // Beijing 2026-11-01 00:00
 ```
 
-`lib/cost-core.mjs` contains the same constants — both copies must be updated together (`test/cost-core.test.mjs` will catch a mismatch). Restart DSH Desktop to apply.
+`lib/cost-core.mjs` contains the same constants — both copies must be updated together (`test/cost-core.test.mjs` will catch a mismatch). The same rule applies to the **credit conversion factor**: `CREDIT_RATE_DEFAULTS` in `lib/credit-core.mjs` must equal the constant in `lib/client.js`. Restart DSH Desktop to apply.
+
+**To recalibrate the credit factor** (new model family, or numbers not matching the balance):
+
+```powershell
+# 1. Ask the host for one real credit figure: WorkBuddy's probe sends one 25k-token request
+$body = '{"modelIds":["deepseek-v4.1-flash"]}'
+Invoke-WebRequest "http://127.0.0.1:<port>/plugins/dsh-connect-workbuddy/probe?region=cn" `
+  -Method POST -Body $body -ContentType application/json -UseBasicParsing | Select-Object -Expand Content
+#    → {"results":[{"outcome":"ok","message":"credit 0.78"}]}    ← cache miss (first run)
+#    → {"results":[{"outcome":"ok","message":"credit 0.02"}]}    ← cache hit (run again)
+
+# 2. factor = credit / (multiplier × input tokens / 1e6)
+#    0.78 / (0.11 × 25023 / 1e6) ≈ 283.4  → becomes missPerMultiplierMillion
+```
 
 **Every November**, once the State Council publishes next year's holiday schedule, add the new year's holidays to `HOLIDAY_VALLEY` — otherwise Chinese public holidays in the new year get billed at peak prices (double, all day). When out of date, the panel shows "holiday table not covering this year".
 
@@ -205,26 +308,32 @@ var WEB_BILLING_EFFECTIVE_MS = Date.UTC(2026, 10, 1) - 8 * 3600000;  // Beijing 
 
 - **Per-turn amounts judge peak/off-peak at the turn's end time** (a turn usually finishes within minutes, so boundary crossings are rare); **the host ledger prices each `assistant/message` individually by its own `time`**, making session/workspace totals more accurate than the per-turn figure.
 - **When a turn switches models mid-flight**, the client's `tokenUsage` is only a turn-wide aggregate; the per-turn amount is estimated with the first model (noted in the panel). The host ledger prices each call by its actual model.
+- **WorkBuddy credits are an estimate**: the real `credit` never reaches the logs (see above). Multipliers come from the upstream catalog and the factor is calibrated on the DeepSeek family; other families drift — balance-delta calibration *shows* the drift but **never rewrites the factor automatically**.
+- **Calibration is polluted by other spend on the same account**: anything you did in the WorkBuddy client during the window also deducts credits and lands in the delta, indistinguishable from DSH's own spend.
+- **A model missing from the multiplier catalog shows `✦—`**: withdrawn upstream, renamed, or referenced through an alias all look like this. The panel reports "N calls not included" rather than treating them as free.
 - **Search/Fetch "success" is a log-level approximation**: the official wording bills successful requests, but logs don't record per-request outcomes — Fetch uses the `tool/result`'s `isError`/`error` (same failure semantics as the official client-ui-chat); a successful `web_search` counts all its sub-queries. Server-side retries of individual sub-queries are invisible, so the estimate may run slightly low.
+- **`web_search` has two execution paths** (clarified 2026-11-17): the server-side DeepSeek search tool writes **no** `web/deepseek-search-llm-request` event, while the local-LLM path writes one per sub-query. Both really hit the Search API and are billed, but only the latter is visible — so "sub-queries == request events" was never a valid invariant (an older live-ledger asserted it and produced a false alarm; fixed).
 - **web_search / web_fetch calls issued inside subagents** as sub-calls are not counted yet (sub-calls have a different log shape, and the client can't see other sessions' nodes either).
 - **Workspace amounts depend on the official internal attribute `data-row-key="workspace:<id>"`** — the only stable anchor given there is no workspace-row slot. If an official update breaks the anchor, amounts **silently disappear** (fail-open) without breaking the sidebar.
 - In **single-column / search / narrow-sidebar** modes the sidebar doesn't render workspace groups, so workspace amounts don't show — expected behavior.
-- Amounts are **book values computed from the official price table**, not invoices; actual charges are whatever DeepSeek bills.
+- Amounts are **book values computed from the official price table** and credits are **estimates derived from upstream multipliers** — neither is an invoice; actual charges are whatever DeepSeek / WorkBuddy bills.
 
 ## Tests
 
 ```powershell
 npm test                 # four groups: pricing-core parity / session scan & ledger / client / host routes
-node test/live-ledger.mjs --limit 5   # smoke test on real local sessions: workspace ranking, Search/Fetch cross-check, self-consistency
+node test/live-ledger.mjs --limit 5 --rates '{"workbuddy:deepseek-v4.1-flash":0.11}'
+                         # real local sessions: both ledgers, aggregation self-consistency, Search/Fetch cross-check
+node test/credit-live.mjs # end-to-end: reads this machine's WorkBuddy catalog & balance against real sessions
 python test/expected_cost.py --check  # 42 independent baseline vectors
 ```
 
 | Test | What it pins down |
 |---|---|
-| `test/cost-core.test.mjs` | The **two pricing implementations** (host & client) agree bit-for-bit on the same vectors (prevents "per-turn sums ≠ session totals"), plus Search/Fetch constants, the effective-date gate, and per-request pricing |
-| `test/session-scan.test.mjs` | zstd multi-frame scanning, torn-frame tolerance, same-(turn,step) replacement, `llm/retry-started` accumulation, Search/Fetch counting (success/failure/effective date/sub-queries), ledger aggregation and incremental re-scan |
-| `test/client.test.mjs` | DOM placement, real component execution, dock cumulative pill, workspace row injection, both slot registrations |
-| `test/host.test.mjs` | Route registration, loopback checks, method limits, JSON shape and cross-consistency of the three scopes |
+| `test/cost-core.test.mjs` | The **two pricing implementations** (host & client) agree bit-for-bit on the same vectors (prevents "per-turn sums ≠ session totals"), plus Search/Fetch constants, the effective-date gate, and per-request pricing; the **credit** implementations get the same treatment, including the easiest mistake of all: "unknown multiplier ≠ multiplier 0" |
+| `test/session-scan.test.mjs` | zstd multi-frame scanning, torn-frame tolerance, same-(turn,step) replacement, `llm/retry-started` accumulation, Search/Fetch counting (success/failure/effective date/sub-queries), provider splitting (workbuddy only feeds credits), history re-pricing when multipliers change, ledger aggregation and incremental re-scan |
+| `test/client.test.mjs` | DOM placement, real component execution, dock cumulative pill, workspace row injection, both slot registrations; **the credit pill uses ✦ not ¥, unknown multiplier shows —, the panel explains multiplier and factor, sidebar shows both currencies** |
+| `test/host.test.mjs` | Route registration, loopback checks, method limits, JSON shape and cross-consistency of the three scopes; **the credit pipeline** (catalog/balance reads, baseline creation, graceful degradation with `available:false` while the CNY ledger stays intact) |
 | `test/expected_cost.py` | An independent Python implementation generating the 42 baseline vectors |
 
 The 42 vectors in `test/vectors.json` cover 8 peak-boundary moments, weekends / public holidays / make-up workdays, timezone conversion for UTC and other offsets, every token-bucket combination, and large/small magnitudes. The JS side compares with 1e-9 tolerance — two independent implementations reaching the same numbers is what makes them trustworthy.
@@ -234,15 +343,17 @@ The 42 vectors in `test/vectors.json` cover 8 peak-boundary moments, weekends / 
 ## Directory layout
 
 ```
-lib/index.js        Host: cordis entry + read-only ledger route + workspace id mapping
-lib/ledger.mjs      Ledger: session scanning, incremental re-scan, per-session/workspace aggregation
-lib/session-scan.mjs Session logs: zstd multi-frame scanning & per-frame decompression, event folding
-lib/cost-core.mjs   Pricing core (host side; kept identical to the client copy by tests)
-lib/client.js       Client: per-turn pill / dock cumulative / workspace amount injection
+lib/index.js        Host: cordis entry + read-only ledger route + workspace id mapping + credit sync & calibration
+lib/ledger.mjs      Ledger: session scanning, incremental re-scan, per-session/workspace aggregation (two ledgers)
+lib/session-scan.mjs Session logs: zstd multi-frame scanning & per-frame decompression, event folding, provider split
+lib/cost-core.mjs   CNY pricing core (host side; kept identical to the client copy by tests)
+lib/credit-core.mjs Credit pricing core: multiplier table, promo discounts, conversion factor, formatting (host side)
+lib/client.js       Client: per-turn pill / dock cumulative / workspace amount injection (¥ and ✦)
 cordis.patch.yml    bundle patch
 install-profile.ps1 Installer
-test/               Four test groups + offline test bench + independent baseline vectors (Python)
+test/               Four test groups + offline test bench + independent baseline vectors (Python) + two real-data smoke scripts
 docs/pricing-notes.md   Price & peak/off-peak verification notes (with credibility grading and sources)
 docs/host-api-notes.md  Host API research (ledger/routes/workspace attribution)
 docs/workspace-ui-notes.md  Workspace UI insertion-point research (anchors and fallback ladder)
+docs/credit-notes.md    WorkBuddy credit calibration evidence: probe measurements, factor derivation, calibration limits
 ```

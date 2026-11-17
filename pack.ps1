@@ -48,8 +48,10 @@ $required = @(
   "lib/index.js",
   "lib/client.js",
   "lib/cost-core.mjs",
+  "lib/credit-core.mjs",
   "lib/ledger.mjs",
   "lib/session-scan.mjs",
+  "docs/credit-notes.md",
   "cordis.patch.yml",
   "install-profile.ps1",
   "README.md",
@@ -117,8 +119,10 @@ $mustContain = @(
   "package/lib/index.js",
   "package/lib/client.js",
   "package/lib/cost-core.mjs",
+  "package/lib/credit-core.mjs",
   "package/lib/ledger.mjs",
   "package/lib/session-scan.mjs",
+  "package/docs/credit-notes.md",
   "package/cordis.patch.yml",
   "package/install-profile.ps1",
   "package/README.md",
@@ -177,7 +181,7 @@ if (!logs.some((line) => line.includes("客户端产物"))) problems.push("没�
 // 客户端产物关键标记
 import { readFileSync } from "node:fs";
 const bundle = readFileSync(new URL("./lib/client.js", import.meta.url), "utf8");
-for (const marker of ["__ModuleLoader__.load", 'id: "dsh-faremeter"', "conversation.chat.assistant-actions", "conversation.composer.dock", "/faremeter/summary"]) {
+for (const marker of ["__ModuleLoader__.load", 'id: "dsh-faremeter"', "conversation.chat.assistant-actions", "conversation.composer.dock", "/faremeter/summary", "computeCreditCost", "isWorkbuddyProvider", "formatCredits"]) {
   if (!bundle.includes(marker)) problems.push("客户端产物缺少标记: " + marker);
 }
 

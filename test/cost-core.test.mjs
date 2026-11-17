@@ -15,6 +15,7 @@ import path from "node:path";
 
 import { createDocument, loadBundle } from "./harness.mjs";
 import * as core from "../lib/cost-core.mjs";
+import * as credit from "../lib/credit-core.mjs";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const CLIENT_BUNDLE = path.join(ROOT, "lib", "client.js");
@@ -162,6 +163,173 @@ test("未知模型回落 Flash 并标记不精确", () => {
   eq(cost.priceExact, false);
   eq(cost.units, 4 * core.UNITS_PER_YUAN, "按 Flash 谷价 4 元/M");
 });
+
+/* ══════════════════ WorkBuddy 积分：两份实现一致性 ══════════════════ */
+
+test("积分：默认折算系数两份实现逐位一致", () => {
+  eq(JSON.stringify(credit.CREDIT_RATE_DEFAULTS), JSON.stringify(client.CREDIT_RATE_DEFAULTS), "CREDIT_RATE_DEFAULTS");
+  eq(credit.CREDIT_UNITS_PER_CREDIT, client.CREDIT_UNITS_PER_CREDIT, "定标单位");
+  eq(credit.CREDIT_UNITS_PER_CREDIT, 1e6);
+  eq(credit.WORKBUDDY_PROVIDER_PREFIX, client.WORKBUDDY_PROVIDER_PREFIX, "provider 前缀");
+});
+
+test("积分：provider 判定两份实现一致（含大小写、空白、变体）", () => {
+  const cases = [
+    "workbuddy", "workbuddy-global", "WorkBuddy", " WORKBUDDY-GLOBAL ",
+    "workbuddy-cn", "deepseek-official", "deepseek-account", "", null, undefined, "work", "xworkbuddy"
+  ];
+  for (const value of cases) {
+    eq(
+      credit.isWorkbuddyProvider(value),
+      client.isWorkbuddyProvider(value),
+      `isWorkbuddyProvider(${JSON.stringify(value)})`
+    );
+  }
+  eq(credit.isWorkbuddyProvider("workbuddy"), true);
+  eq(credit.isWorkbuddyProvider("workbuddy-global"), true);
+  eq(credit.isWorkbuddyProvider("deepseek-official"), false);
+  eq(credit.isWorkbuddyProvider(""), false);
+  eq(credit.isWorkbuddyProvider(null), false);
+});
+
+test("积分：同一批向量上两份实现给出同一个整数 units", () => {
+  const usages = [
+    { cacheReadTokens: 1_000_000, uncachedInputTokens: 0, outputTokens: 0 },
+    { cacheReadTokens: 0, uncachedInputTokens: 1_000_000, outputTokens: 0 },
+    { cacheReadTokens: 0, uncachedInputTokens: 0, outputTokens: 1_000_000 },
+    { cacheReadTokens: 297_069, uncachedInputTokens: 13_251_584, outputTokens: 79_318 },
+    { cacheReadTokens: 0, uncachedInputTokens: 0, outputTokens: 0 },
+    { totalTokens: 5000, outputTokens: 1000 }
+  ];
+  const multipliers = [0, 0.03, 0.11, 0.29, 0.69, 1.62, 6.67];
+  for (const usage of usages) {
+    for (const multiplier of multipliers) {
+      const host = credit.creditUnitsOf(usage, multiplier);
+      const clientSide = client.computeCreditCost(usage, multiplier);
+      eq(host.units, clientSide.units, `usage=${JSON.stringify(usage)} × ${multiplier}`);
+    }
+  }
+});
+
+test("积分：倍率为 0 的免费模型算出 0，但仍标记为已定价", () => {
+  const host = credit.creditUnitsOf({ uncachedInputTokens: 1_000_000 }, 0);
+  const free = client.computeCreditCost({ uncachedInputTokens: 1_000_000 }, 0);
+  eq(host.units, 0, "免费模型不花积分");
+  eq(host.priced, true, "但这是「确实是 0」，不是「算不出」");
+  eq(free.units, 0);
+  eq(free.priced, true);
+});
+
+test("积分：倍率未知 → priced:false、units:0（不猜）", () => {
+  for (const bad of [null, undefined, NaN, -1, "abc"]) {
+    const host = credit.creditUnitsOf({ uncachedInputTokens: 1_000_000 }, bad);
+    const side = client.computeCreditCost({ uncachedInputTokens: 1_000_000 }, bad);
+    eq(host.priced, false, `倍率 ${String(bad)} 应判为未定价`);
+    eq(host.units, 0);
+    eq(side.units, 0);
+    eq(side.priced, false);
+    eq(side.multiplier, null);
+  }
+});
+
+test("积分：三档 token 的相对价格（命中 < 未命中 < 输出）", () => {
+  const miss = credit.creditUnitsOf({ uncachedInputTokens: 1_000_000 }, 1);
+  const hit = credit.creditUnitsOf({ cacheReadTokens: 1_000_000 }, 1);
+  const out = credit.creditUnitsOf({ outputTokens: 1_000_000 }, 1);
+  ok(hit.units < miss.units, "命中档便宜");
+  ok(out.units > miss.units, "输出档更贵");
+  eq(miss.units, 283_400_000, "未命中：1M × 1 × 283.4 = 283.4 积分");
+  eq(out.units, Math.round(283.4 * 4 * 1e6), "输出 = 未命中 × 4");
+  ok(Math.abs(hit.units - Math.round((283.4 / 39) * 1e6)) <= 1, "命中 = 未命中 / 39");
+});
+
+test("积分：整数定标，累加无漂移", () => {
+  const one = credit.creditUnitsOf({ cacheReadTokens: 1_234_567, uncachedInputTokens: 8_888_888, outputTokens: 456_789 }, 0.29);
+  let sum = 0;
+  for (let i = 0; i < 1000; i += 1) sum += one.units;
+  eq(sum, one.units * 1000, "整数累加应精确");
+  eq(Number.isSafeInteger(sum), true);
+});
+
+test("积分：格式化规则两份一致", () => {
+  const cases = [0, 0.00001, 0.0001, 0.005, 0.02, 0.5, 1, 31.174, 1418.58, 12345.6];
+  for (const value of cases) {
+    eq(credit.formatCredits(value), client.formatCredits(value), `formatCredits(${value})`);
+  }
+  eq(credit.formatCredits(0), "0");
+  eq(credit.formatCredits(0.00001), "<0.0001");
+  eq(credit.formatCredits(0.005), "0.0050");
+  eq(credit.formatCredits(0.02), "0.020");
+  eq(credit.formatCredits(31.174), "31.17");
+  eq(credit.formatCredits(1418.58), "1418.6", "100–10000 保留一位小数");
+  eq(credit.formatCredits(12345.6), "12,346", "上万收回整数并加千分位");
+  eq(credit.formatCredits(-5), "0", "负数按 0（不该出现，但不显示负积分）");
+});
+
+test("积分：促销倍率按「此刻生效」替换，不按角标猜", () => {
+  // 真实目录里的形状：glm-5.2 的夜间折扣是 discount.multiplier = 0.5（**替换值**，不是系数）
+  const nightPromo = {
+    id: "glm-52-night-discount-202607",
+    source: "promotion",
+    priority: 100,
+    badge: { label: "夜间折扣" },
+    hover: { textZh: "每晚 23:00—次日 8:00 积分限时立减" },
+    schedule: { timezone: "Asia/Shanghai", daily: [{ start: "23:00", end: "7:50" }] },
+    discount: { multiplier: 0.5, displayMode: "strikethrough" }
+  };
+  const model = { id: "glm-5.2", creditMultiplier: 0.79, promos: [nightPromo] };
+
+  const atNight = Date.parse("2026-11-17T02:00:00+08:00");   // 在 23:00–7:50 内
+  const atNoon = Date.parse("2026-11-17T12:00:00+08:00");    // 不在窗口内
+  eq(credit.creditRatesOfCatalog([model], "workbuddy", atNight)["workbuddy:glm-5.2"], 0.5, "窗口内用折后倍率");
+  eq(credit.creditRatesOfCatalog([model], "workbuddy", atNoon)["workbuddy:glm-5.2"], 0.79, "窗口外回到原价");
+
+  // 只有角标、没有 discount 的促销不改变倍率（真实目录里 deepseek 系就是这种）
+  const badgeOnly = { id: "badge", source: "promotion", priority: 50, badge: { label: "夜间折扣" } };
+  const dsModel = { id: "deepseek-v4.1-flash", creditMultiplier: 0.11, promos: [badgeOnly] };
+  eq(credit.creditRatesOfCatalog([dsModel], "workbuddy", atNight)["workbuddy:deepseek-v4.1-flash"], 0.11, "角标不折价");
+
+  // displayMode 不是 replace / strikethrough 的条目不参与
+  eq(credit.promoMultiplierAt([{ ...nightPromo, discount: { multiplier: 0.1, displayMode: "badge" } }], atNight), null);
+
+  // 绝对窗口之外一律不生效
+  const expired = { ...nightPromo, schedule: { ...nightPromo.schedule, validUntil: Date.parse("2026-11-01T00:00:00+08:00") } };
+  eq(credit.promoMultiplierAt([expired], atNight), null, "过期促销不折价");
+
+  // 时段读不懂（dailyUnusable）时不猜「全天有效」
+  const unusable = { ...nightPromo, schedule: { timezone: "Asia/Shanghai", dailyUnusable: true } };
+  eq(credit.promoMultiplierAt([unusable], atNight), null);
+});
+
+test("积分：目录同时登记带 provider 与裸模型名的键（历史日志 provider 可能为空）", () => {
+  const rates = credit.creditRatesOfCatalog(
+    [{ id: "glm-5.3", creditMultiplier: 0.69 }, { id: "bad" }, { creditMultiplier: 1 }],
+    "workbuddy",
+    Date.now()
+  );
+  eq(rates["workbuddy:glm-5.3"], 0.69);
+  eq(rates["glm-5.3"], 0.69, "裸模型名兜底");
+  eq(rates["workbuddy:bad"], undefined, "没有倍率的模型不编一个出来");
+  eq(Object.keys(rates).length, 2, "无效条目被跳过");
+  // 非法输入不抛
+  eq(JSON.stringify(credit.creditRatesOfCatalog(null, "workbuddy")), "{}");
+  eq(JSON.stringify(credit.creditRatesOfCatalog([], "")), "{}");
+});
+
+test("积分：分钟解析与固定偏移兜底", () => {
+  eq(credit.minutesOfClock("23:00"), 1380);
+  eq(credit.minutesOfClock("07:50"), 470);
+  eq(credit.minutesOfClock("24:00"), 1440);
+  eq(credit.minutesOfClock("24:01"), null);
+  eq(credit.minutesOfClock("9:5"), null, "分钟必须两位");
+  eq(credit.minutesOfClock(1380), null, "数字不猜");
+  eq(credit.minutesOfClock(null), null);
+  // 时区读不懂时退化成北京时间，不抛
+  const at = Date.parse("2026-11-17T02:00:00+08:00");
+  eq(credit.minutesInZone(at, "Asia/Shanghai"), 120);
+  eq(credit.minutesInZone(at, "Not/AZone"), 120, "非法时区退化成北京时间");
+});
+
 
 const total = passed + failures.length;
 console.log(`\n计价核心一致性测试：${passed}/${total} 通过`);

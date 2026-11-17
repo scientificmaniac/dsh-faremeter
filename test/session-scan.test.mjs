@@ -338,6 +338,162 @@ asyncTest("ledger：不存在的会话目录返回空账本而不是抛错", asy
   eq(Object.keys(snapshot.sessions).length, 0);
 });
 
+// ── WorkBuddy 积分：按 provider 分流 ────────────────────────────────────────
+
+/** 造一条来自指定 provider 的 assistant 事件。 */
+function workbuddyEvent({ turn, step, at, model = "deepseek-v4.1-flash", provider = "workbuddy", usage }) {
+  return {
+    type: "assistant/message",
+    seq: (turn + 1) * 100 + step,
+    time: at,
+    data: {
+      turn,
+      step,
+      usage,
+      message: { role: "assistant", content: [], source: { kind: "model", provider, model } }
+    }
+  };
+}
+
+test("costOfEvents：workbuddy 调用只进积分，不进人民币", () => {
+  const events = [
+    sessionHeader("c1", "E:\\p"),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000, outputTokens: 0 } })
+  ];
+  const cost = costOfEvents(events, { creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11 } });
+  eq(cost.tokenUnits, 0, "人民币部分必须为 0");
+  eq(cost.units, 0, "总额（人民币）为 0");
+  ok(cost.creditUnits > 0, "应算出积分");
+  eq(cost.creditCalls, 1);
+  eq(cost.creditUnpriced, 0);
+  // 手算：1,000,000 × 0.11 × 283.4 / 1e6 = 31.174 积分
+  const expected = Math.round(1_000_000 * 0.11 * 283.4 / 1e6 * 1e6);
+  eq(cost.creditUnits, expected, "积分 = 倍率 × token × 基准系数");
+});
+
+test("costOfEvents：workbuddy-global 也算积分（按 provider 前缀识别）", () => {
+  const events = [
+    sessionHeader("c2", "E:\\p"),
+    workbuddyEvent({
+      turn: 0, step: 0, at: VALLEY, provider: "workbuddy-global", model: "gpt-5.6",
+      usage: { inputTokens: 1_000_000, outputTokens: 0 }
+    })
+  ];
+  const cost = costOfEvents(events, { creditRates: { "workbuddy-global:gpt-5.6": 1 } });
+  ok(cost.creditUnits > 0, "国际版同样算积分");
+  eq(cost.tokenUnits, 0);
+});
+
+test("costOfEvents：倍率未知时计为未定价（不编造、也不当免费）", () => {
+  const events = [
+    sessionHeader("c3", "E:\\p"),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, model: "unknown-model", usage: { inputTokens: 1_000_000 } })
+  ];
+  const cost = costOfEvents(events, { creditRates: {} });
+  eq(cost.creditUnits, 0, "算不出就不给数字");
+  eq(cost.creditUnpriced, 1, "但必须记下「有一次算不出」");
+  eq(cost.creditCalls, 1);
+});
+
+test("costOfEvents：人民币与积分混在一个会话里，两条口径各自独立", () => {
+  const events = [
+    sessionHeader("c4", "E:\\p"),
+    assistantEvent({ turn: 0, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000 } }),
+    workbuddyEvent({ turn: 1, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000 } })
+  ];
+  const cost = costOfEvents(events, { creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11 } });
+  const money = computeCost({ uncachedInputTokens: 1_000_000 }, "deepseek-flash", VALLEY).units;
+  eq(cost.tokenUnits, money, "人民币只算那一条");
+  ok(cost.creditUnits > 0, "积分只算另一条");
+  eq(cost.units, money, "人民币总额不掺积分");
+});
+
+test("costOfEvents：workbuddy 的流式演进同样只替换、不重复累加", () => {
+  const events = [
+    sessionHeader("c5", "E:\\p"),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000 } }),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000, outputTokens: 100 } })
+  ];
+  const cost = costOfEvents(events, { creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11 } });
+  eq(cost.creditCalls, 1, "同一步骤只算一次");
+  const single = costOfEvents([sessionHeader("c5b", "E:\\p"),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000, outputTokens: 100 } })
+  ], { creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11 } });
+  eq(cost.creditUnits, single.creditUnits, "结果应等于只算最后一份样本");
+});
+
+test("costOfEvents：积分按模型分别累计，供面板列明细", () => {
+  const events = [
+    sessionHeader("c6", "E:\\p"),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, model: "deepseek-v4.1-flash", usage: { inputTokens: 1_000_000 } }),
+    workbuddyEvent({ turn: 1, step: 0, at: VALLEY, model: "glm-5.3", usage: { inputTokens: 1_000_000 } })
+  ];
+  const cost = costOfEvents(events, {
+    creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11, "workbuddy:glm-5.3": 0.69 }
+  });
+  ok(Object.keys(cost.creditModels).length === 2, "两个模型各一行");
+  ok(cost.creditModels["deepseek-v4.1-flash"] > 0);
+  ok(cost.creditModels["glm-5.3"] > cost.creditModels["deepseek-v4.1-flash"], "倍率高的模型积分更多");
+});
+
+test("costOfEvents：workbuddy 调用不计 Search/Fetch 按次费（那是官方服务端能力）", () => {
+  // web 工具调用本身与 provider 无关，这里验证「积分会话里出现 web 调用」时
+  // 两边口径不会互相污染：web 计费仍进人民币侧，积分侧只按 token 算。
+  const events = [
+    sessionHeader("c7", "E:\\p"),
+    workbuddyEvent({ turn: 1, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000 } }),
+    ...webCall({ at: AFTER, name: "web_fetch", args: "{\"url\": \"https://a\"}" })
+  ];
+  const cost = costOfEvents(events, { creditRates: { "workbuddy:deepseek-v4.1-flash": 0.11 } });
+  eq(cost.webUnits, 500000, "抓取费仍在人民币侧");
+  eq(cost.tokenUnits, 0, "但没有 token 人民币费用");
+  ok(cost.creditUnits > 0, "积分只由 token 产生");
+});
+
+asyncTest("ledger：setCreditRates 会让历史会话按新倍率重算", async () => {
+  const root = path.join(tmpRoot, "sessions-credit");
+  writeSessionFile(path.join(root, "--wsC--", "sess-c"), [
+    sessionHeader("sess-c", "E:\\wsC"),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000 } })
+  ]);
+
+  const ledger = createLedger({ sessionsRoot: root, log: () => {} });
+  await ledger.refresh();
+  eq(ledger.snapshot().creditUnits, 0, "没有倍率表时算不出积分");
+
+  ledger.setCreditRates({ "workbuddy:deepseek-v4.1-flash": 0.11 });
+  await ledger.refresh();
+  const withRate = ledger.snapshot().creditUnits;
+  ok(withRate > 0, "注入倍率后应重算出积分");
+
+  // 换一个倍率：文件一个字节都没变，结论必须跟着变
+  ledger.setCreditRates({ "workbuddy:deepseek-v4.1-flash": 0.22 });
+  await ledger.refresh();
+  const doubled = ledger.snapshot().creditUnits;
+  eq(doubled, withRate * 2, "倍率翻倍，积分翻倍（历史一起重算）");
+
+  // 同一份表再设一次不该触发重算（幂等）
+  eq(ledger.setCreditRates({ "workbuddy:deepseek-v4.1-flash": 0.22 }), false, "同一份表应被判为未变化");
+});
+
+asyncTest("ledger：工作区分桶带上积分与未定价调用数", async () => {
+  const root = path.join(tmpRoot, "sessions-credit2");
+  writeSessionFile(path.join(root, "--wsD--", "sess-d"), [
+    sessionHeader("sess-d", "E:\\wsD"),
+    workbuddyEvent({ turn: 0, step: 0, at: VALLEY, usage: { inputTokens: 1_000_000 } }),
+    workbuddyEvent({ turn: 1, step: 0, at: VALLEY, model: "mystery", usage: { inputTokens: 500_000 } })
+  ]);
+  const ledger = createLedger({ sessionsRoot: root, log: () => {} });
+  ledger.setCreditRates({ "workbuddy:deepseek-v4.1-flash": 0.11 });
+  await ledger.refresh();
+  const snapshot = ledger.snapshot();
+  eq(snapshot.sessions["sess-d"].creditCalls, 2);
+  eq(snapshot.sessions["sess-d"].creditUnpriced, 1, "一个模型没有倍率");
+  ok(snapshot.workspaces["E:\\wsD"].creditUnits > 0, "工作区分桶应有积分");
+  eq(snapshot.workspaces["E:\\wsD"].creditUnpriced, 1);
+  eq(snapshot.creditUnits, snapshot.sessions["sess-d"].creditUnits, "总额与分项自洽");
+});
+
 async function runAsync() {
   for (const [name, fn] of asyncTests) {
     try {
