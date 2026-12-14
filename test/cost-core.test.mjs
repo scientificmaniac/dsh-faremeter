@@ -232,15 +232,61 @@ test("积分：倍率未知 → priced:false、units:0（不猜）", () => {
   }
 });
 
-test("积分：三档 token 的相对价格（命中 < 未命中 < 输出）", () => {
+test("积分：三档 token 同价 —— WorkBuddy 不区分缓存命中", () => {
+  // 这是 2026-12-14 重新标定后最重要的断言。
+  // 旧实现照搬 DeepSeek 官方人民币价目表的「命中 ¥0.02 vs 未命中 ¥1」，
+  // 让每轮积分系统性低估 21%~46% —— 因为 WorkBuddy 的积分是另一套计价体系。
   const miss = credit.creditUnitsOf({ uncachedInputTokens: 1_000_000 }, 1);
   const hit = credit.creditUnitsOf({ cacheReadTokens: 1_000_000 }, 1);
   const out = credit.creditUnitsOf({ outputTokens: 1_000_000 }, 1);
-  ok(hit.units < miss.units, "命中档便宜");
-  ok(out.units > miss.units, "输出档更贵");
-  eq(miss.units, 283_400_000, "未命中：1M × 1 × 283.4 = 283.4 积分");
-  eq(out.units, Math.round(283.4 * 4 * 1e6), "输出 = 未命中 × 4");
-  ok(Math.abs(hit.units - Math.round((283.4 / 39) * 1e6)) <= 1, "命中 = 未命中 / 39");
+  eq(hit.units, miss.units, "命中与未命中同价");
+  eq(out.units, miss.units, "输出与未命中同价");
+  eq(miss.units, 13_500_000, "1M × 倍率1 × 13.5 = 13.5 积分");
+  // 默认值本身就是这个契约
+  eq(credit.CREDIT_RATE_DEFAULTS.hitToMissRatio, 1, "默认命中比 = 1");
+  eq(credit.CREDIT_RATE_DEFAULTS.outToMissRatio, 1, "默认输出比 = 1");
+  eq(credit.CREDIT_RATE_DEFAULTS.missPerMultiplierMillion, 13.5, "默认基准 = 13.5");
+});
+
+test("积分：标定样本回算 —— 单会话真值 131.69 必须对得上", () => {
+  // 用户从 WorkBuddy 看到的真实消耗：session-e8b4bb10 = 131.69 积分
+  const usage = {
+    uncachedInputTokens: 352_956,
+    cacheReadTokens: 88_202_496,
+    outputTokens: 183_923
+  };
+  const got = credit.creditUnitsOf(usage, 0.11);
+  const expected = 131.69;
+  const deviation = Math.abs(got.credits / expected - 1);
+  ok(
+    deviation < 0.01,
+    `回算偏差 ${(deviation * 100).toFixed(2)}% 应 < 1%（真实 ${expected}，估算 ${got.credits.toFixed(4)}）`
+  );
+  // 旧系数对同一会话低估约 21% —— 用它当反例，钉住「不能再退回旧值」
+  const oldStyle = (352_956 * 283.4 * 0.11 / 1e6) +
+    (88_202_496 * (283.4 / 39) * 0.11 / 1e6) +
+    (183_923 * 283.4 * 4 * 0.11 / 1e6);
+  ok(
+    oldStyle < expected * 0.85,
+    `旧口径确实低估 15% 以上（旧值 ${oldStyle.toFixed(1)} vs 真值 ${expected}）`
+  );
+});
+
+test("积分：三个增量样本的偏差都在 8% 内", () => {
+  // 这三个样本来自 turnCredits 两次读数之差，轮次数与日志调用数严格相等
+  const samples = [
+    { miss: 744, hit: 892_160, out: 267, real: 1.42 },
+    { miss: 1_176, hit: 1_340_928, out: 436, real: 2.15 },
+    { miss: 510, hit: 447_744, out: 104, real: 0.72 }
+  ];
+  for (const s of samples) {
+    const got = credit.creditUnitsOf(
+      { uncachedInputTokens: s.miss, cacheReadTokens: s.hit, outputTokens: s.out },
+      0.11
+    );
+    const dev = Math.abs(got.credits / s.real - 1);
+    ok(dev < 0.08, `样本 ${JSON.stringify(s)} 偏差 ${(dev * 100).toFixed(1)}% 应 < 8%`);
+  }
 });
 
 test("积分：整数定标，累加无漂移", () => {

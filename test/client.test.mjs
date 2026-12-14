@@ -846,8 +846,9 @@ test("积分：computeCreditCost 按倍率估算，倍率未知不猜", () => {
   const usage = { uncachedInputTokens: 1_000_000 };
   const priced = I.computeCreditCost(usage, 0.11);
   eq(priced.priced, true);
-  eq(priced.units, Math.round(1_000_000 * 0.11 * 283.4 / 1e6 * 1e6), "1M × 0.11 × 283.4");
-  eq(priced.credits, 31.174);
+  // 2026-12-14 标定：1M × 0.11 × 13.5 / 1e6 = 1.485 积分
+  eq(priced.units, Math.round(1_000_000 * 0.11 * 13.5 / 1e6 * 1e6), "1M × 0.11 × 13.5");
+  eq(priced.credits, 1.485);
 
   for (const bad of [null, undefined, NaN]) {
     const unpriced = I.computeCreditCost(usage, bad);

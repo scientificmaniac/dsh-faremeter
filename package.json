@@ -1,6 +1,6 @@
 {
   "name": "dsh-faremeter",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "给 AI 对话打表：按 DeepSeek 官方价显示每轮 / 每会话 / 每工作区人民币费用——token 三档 + 峰谷分时，2026-11-01 起网页搜索/抓取按次计费（¥5/1000 次）；WorkBuddy 接入的模型另按积分（✦）估算并用真实余额校准",
   "license": "MIT",
   "author": "scientificmaniac",

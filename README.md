@@ -74,32 +74,46 @@ token 按官方三档 + 峰谷实时计价；2026-11-01 起网页搜索/抓取�
 日志**（本机实测 15,912 条 `assistant/message`，`usage` 只有 token 三档，一个 `credit`
 都没有）。所以每轮积分只能按上游公布的**积分倍率**（`creditMultiplier`）× token 折算。
 
-折算系数不是猜的，是 2026-11-17 用 `dsh-connect-workbuddy` 的 `/probe` 路由
-（它会发一条真实请求并把上游回的 `credit` 原样报出来）实测标定的：
+折算系数用 **四个独立样本**标定（2026-12-14 重标，推翻了 11-17 的旧值）：
 
-| 模型 | 倍率 | probe 输入 | 缓存 | 上游 `credit` | 反推「积分/(倍率×百万)」 |
-|---|---|---|---|---|---|
-| `deepseek-v4.1-flash` | 0.11 | 25,023 | 否 | 0.78 | **283** |
-| `deepseek-v4.1-flash` | 0.11 | ~25,000 | 命中 | 0.02 | 7.3（≈ 未命中的 1/39） |
-| `hy4std` | 0.29 | ~25,000 | 否 | 0.17 | 23 |
-| `hy4flash` | 0.03 | ~25,000 | 否 | 0.02 | 27 |
+| 样本 | 真实积分 | 反推系数 |
+|---|---|---|
+| 单会话（用户在 WorkBuddy 看到的消耗） | 131.69 | 13.49 |
+| 增量 #1（`turnCredits` 两次读数差，2 轮） | 1.42 | 14.45 |
+| 增量 #2（同上，3 轮） | 2.15 | 14.56 |
+| 增量 #3（同上，1 轮） | 0.72 | 14.60 |
 
-两条硬结论，都写进了默认值：
+增量样本最干净：三个窗口里 `turnCredits.turns` 的增量与会话日志调用数**每次严格相等**
+（2=2、3=3、1=1），说明没有隐藏请求混入。
 
-1. **倍率只是相对系数，不是绝对单价** —— 同为 0.11 的 DeepSeek 系比腾讯系贵约 11 倍。
-   默认系数按 DeepSeek 系标定（本机主力模型），别的模型族靠下面的**余额差校准**自动修正；
-2. **缓存命中档约为未命中档的 1/39**（官方 DeepSeek 价目表是 1/50，量级一致）。
+**关键结论：WorkBuddy 的积分对三档 token 收同一单价。**
+
+| 命中折扣假设 | 四个样本的离散度 |
+|---|---|
+| **1（同价）** | **8.3%** |
+| 1/5 | 12.0% |
+| 1/39（旧值） | 35.2% |
+
+旧值套用了 DeepSeek 官方人民币价目表的「命中 ¥0.02 vs 未命中 ¥1」（差 50 倍），
+但**积分是另一套计价体系，不区分缓存命中**。旧口径让每轮积分系统性
+**低估 21%~46%**（单会话估成 104.44，真值 131.69）。
 
 默认折算：
 
 ```js
 // lib/credit-core.mjs 与 lib/client.js 各一份，测试钉住逐位一致
 CREDIT_RATE_DEFAULTS = {
-  missPerMultiplierMillion: 283.4,  // 积分 / (倍率 × 百万未命中 token)
-  hitToMissRatio: 1 / 39,           // 命中档 / 未命中档
-  outToMissRatio: 4                 // 输出档 / 未命中档
+  missPerMultiplierMillion: 13.5,  // 积分 / (倍率 × 百万 token)
+  hitToMissRatio: 1,               // 三档同价
+  outToMissRatio: 1                // 输出占比极小，1 与 4 差异 < 1%
 };
 ```
+
+含义：倍率 0.11 的 DeepSeek 系 = **1.485 积分 / 百万 token**。
+回算验证：单会话偏差 **+0.1%**，三个增量样本 −6.6% ~ −7.5%（上游两位小数取整）。
+
+> 完整证据链（含一次被推翻的错误中间结论、以及 400 次未落日志请求的未解之谜）
+> 见 [docs/credit-notes.md](docs/credit-notes.md)。
 
 ### 校准：拿真实余额证明估算偏了多少
 
@@ -296,24 +310,27 @@ var PRICING = { "deepseek-flash": FLASH_PRICE, ... };
 var WEB_REQUEST_UNITS = 500000;
 var WEB_BILLING_EFFECTIVE_MS = Date.UTC(2026, 10, 1) - 8 * 3600000;  // 北京 2026-11-01 00:00
 // WorkBuddy 积分折算（与 lib/credit-core.mjs 同值）
-var CREDIT_RATE_DEFAULTS = { missPerMultiplierMillion: 283.4, hitToMissRatio: 1 / 39, outToMissRatio: 4 };
+var CREDIT_RATE_DEFAULTS = { missPerMultiplierMillion: 13.5, hitToMissRatio: 1, outToMissRatio: 1 };
 ```
 
 `lib/cost-core.mjs` 里有同名常量，两处必须一起改（`test/cost-core.test.mjs` 会抓）。**积分折算系数**同理：`lib/credit-core.mjs` 的 `CREDIT_RATE_DEFAULTS` 与 `lib/client.js` 里的同名常量必须一致。改完重开 DSH Desktop 生效。
 
-**要重新标定积分系数**（换了模型族、或份额与余额对不上）：
+**要重新标定积分系数**（换了模型族、或估算与余额对不上）：
 
 ```powershell
-# 1. 让宿主回一次真实 credit：WorkBuddy 的 probe 会发一条 25k token 的真实请求
-$body = '{"modelIds":["deepseek-v4.1-flash"]}'
-Invoke-WebRequest "http://127.0.0.1:<端口>/plugins/dsh-connect-workbuddy/probe?region=cn" `
-  -Method POST -Body $body -ContentType application/json -UseBasicParsing | Select-Object -Expand Content
-#    → {"results":[{"outcome":"ok","message":"credit 0.78"}]}    ← 未命中（首次）
-#    → {"results":[{"outcome":"ok","message":"credit 0.02"}]}    ← 命中（再跑一次）
+# 方式一：单会话真值（最直接 —— 把 WorkBuddy 界面上看到的数字填进去）
+node test/_calibrate-session.mjs <sessionId> <真实积分>
 
-# 2. 系数 = credit / (倍率 × 输入 token / 1e6)
-#    0.78 / (0.11 × 25023 / 1e6) ≈ 283.4  → 写进 missPerMultiplierMillion
+# 方式二：增量标定（受控实验：start → 让会话跑几轮 → stop）
+node test/_incremental.mjs start
+#   … 发几条消息 …
+node test/_incremental.mjs stop
 ```
+
+增量标定最可靠：它用 `turnCredits`（插件内存累加器，宿主重启清零）两次读数之差
+作真实值，同时从会话日志取 token 增量，两边一轮对一轮地相除。
+
+> `/probe` 路由在 2026-12-14 起返回 **401**（DSH 给插件路由加了认证），不能再用来取单次 `credit`。
 
 **每年 11 月**国务院公布次年节假日安排后，需要把新年份的放假日补进 `HOLIDAY_VALLEY`，否则新年度的法定节假日会被按高峰价算（每个假日每天贵一倍）。漏补时面板会提示「节假日表尚未覆盖本年度」。
 
@@ -321,8 +338,10 @@ Invoke-WebRequest "http://127.0.0.1:<端口>/plugins/dsh-connect-workbuddy/probe
 
 - **每轮金额按该轮结束时刻判定峰谷**（一轮通常几分钟内结束，跨边界极少）；**宿主账本按每次 `assistant/message` 的 `time` 逐次计价**，所以会话/工作区累计比单轮金额更准。
 - **一轮内切换过模型**时，客户端 `tokenUsage` 只有整轮汇总，单轮金额按第一个模型估算（面板会注明）；宿主账本按每次调用的真实模型计价。
-- **WorkBuddy 积分是估算值**：真实 `credit` 不落日志（见上文「为什么是估算」）。倍率来自上游目录，折算系数按 DeepSeek 系标定；别的模型族会偏，靠余额差校准把偏差显示出来，但**不会自动改写系数**。
+- **WorkBuddy 积分是估算值**：真实 `credit` 不落日志（见上文「为什么是估算」）。倍率来自上游目录，系数由四样本标定为 13.5、三档同价；别的模型族会偏，靠余额差校准把偏差显示出来，但**不会自动改写系数**。
 - **积分校准会被同账号的其它花费污染**：观测窗口内你在 WorkBuddy 客户端里用过同一账号，那部分也扣积分，差额里分不出来。
+- **`turnCredits` 是内存计数器**，宿主重启即清零。用它做标定必须用 `hostStartedAt` 截时间窗或做增量对齐 —— 直接拿它与全部历史日志比会得到相差 170 倍的错误结论（详见 credit-notes.md）。
+- **本地 `.dshw-usage.json` 可能记的是已失效账号**：本机实测该文件记录的是 `6e48142b…`（`excludedBy: failed`），其 `debit` 合计 8.72 积分，而当前活跃账号抹掉了 300+ 积分。核对余额前先确认账号对得上。
 - **模型不在倍率目录里时显示 `✦—`**：上游下架 / 换名 / 用了别名都会这样。面板会写「N 次调用未计入」，而不是把它们按 0 算。
 - **Search/Fetch 的「成功」是日志近似**：官方只说按成功请求计费，但日志里没有逐请求的成败记录——Fetch 用 `tool/result` 的 `isError`/`error` 判定（与官方 client-ui-chat 的失败语义一致）；Search 一次调用成功即计全部子查询。子查询被服务端内部重试的情况不可见，可能略少算。
 - **`web_search` 有两条执行路径**（2026-11-17 实测澄清）：走 DeepSeek 服务端搜索工具时**不产生** `web/deepseek-search-llm-request` 事件；走本地 LLM 代打时每个子查询一条。两者都真的向 Search API 发了请求、都按次付费，但只有后者在日志里看得见 —— 所以「子查询数 == 请求事件数」这个断言**本来就不该成立**（旧版 live-ledger 正是在这里报假警报，已修）。
@@ -368,5 +387,5 @@ test/               四组测试 + 离线测试台 + 独立基准向量（Python
 docs/pricing-notes.md  价格与峰谷规则的核实记录（含可信度分级与来源）
 docs/host-api-notes.md 宿主 API 调研（账本/路由/工作区归属）
 docs/workspace-ui-notes.md 工作区 UI 插入点调研（锚点与降级阶梯）
-docs/credit-notes.md   WorkBuddy 积分的标定证据：probe 实测、系数反推与校准边界
+docs/credit-notes.md   WorkBuddy 积分的标定证据：四样本反推、三档同价的依据与校准边界
 ```

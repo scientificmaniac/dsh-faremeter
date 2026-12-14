@@ -366,8 +366,9 @@ test("costOfEvents：workbuddy 调用只进积分，不进人民币", () => {
   ok(cost.creditUnits > 0, "应算出积分");
   eq(cost.creditCalls, 1);
   eq(cost.creditUnpriced, 0);
-  // 手算：1,000,000 × 0.11 × 283.4 / 1e6 = 31.174 积分
-  const expected = Math.round(1_000_000 * 0.11 * 283.4 / 1e6 * 1e6);
+  // 手算：1,000,000 × 倍率 0.11 × 13.5 / 1e6 = 1.485 积分
+  // （2026-12-14 标定：三档同价，基准 13.5；旧值是未命中 283.4 且命中打 1/39）
+  const expected = Math.round(1_000_000 * 0.11 * 13.5 / 1e6 * 1e6);
   eq(cost.creditUnits, expected, "积分 = 倍率 × token × 基准系数");
 });
 

@@ -78,24 +78,48 @@ events, `usage` carries only the three token buckets — zero `credit` keys). Pe
 therefore have to be derived from the upstream-published **credit multiplier**
 (`creditMultiplier`) × tokens.
 
-The conversion factor is not a guess. It was calibrated 2026-11-17 through
-`dsh-connect-workbuddy`'s `/probe` route, which sends one real request and relays the
-upstream's `credit` verbatim:
+The conversion factor was calibrated from **four independent samples** (re-calibrated
+2026-12-14, superseding the 11-17 value):
 
-| Model | Multiplier | Probe input | Cached | Upstream `credit` | Credits / (multiplier × 1M) |
-|---|---|---|---|---|---|
-| `deepseek-v4.1-flash` | 0.11 | 25,023 | no | 0.78 | **283** |
-| `deepseek-v4.1-flash` | 0.11 | ~25,000 | hit | 0.02 | 7.3 (≈ 1/39 of miss) |
-| `hy4std` | 0.29 | ~25,000 | no | 0.17 | 23 |
-| `hy4flash` | 0.03 | ~25,000 | no | 0.02 | 27 |
+| Sample | Real credits | Derived factor |
+|---|---|---|
+| Single session (figure the user saw in WorkBuddy) | 131.69 | 13.49 |
+| Increment #1 (`turnCredits` delta, 2 turns) | 1.42 | 14.45 |
+| Increment #2 (same, 3 turns) | 2.15 | 14.56 |
+| Increment #3 (same, 1 turn) | 0.72 | 14.60 |
 
-Two hard facts, both baked into the defaults:
+The increments are the clean ones: in all three windows `turnCredits.turns` grew by
+**exactly** the session log's call count (2=2, 3=3, 1=1), so no hidden requests slipped in.
 
-1. **The multiplier is a relative coefficient, not an absolute unit price** — at the same
-   0.11, the DeepSeek family costs ~11× the Tencent family. The default factor is calibrated
-   on the DeepSeek family (this machine's daily driver); other families drift, which is what
-   the **balance-delta calibration** below is for.
-2. **A cache hit costs ~1/39 of a miss** (DeepSeek's own public table is 1/50 — same order).
+**Key finding: WorkBuddy charges the same unit price for all three token buckets.**
+
+| Cache-hit discount assumed | Spread across the four samples |
+|---|---|
+| **1 (same price)** | **8.3%** |
+| 1/5 | 12.0% |
+| 1/39 (old value) | 35.2% |
+
+The old value copied DeepSeek's CNY table ("hit ¥0.02 vs miss ¥1", a 50× gap), but
+**credits are a different metering system that does not distinguish cache hits**. That old
+rule made every turn **understate by 21%–46%** (single session estimated 104.44 vs 131.69).
+
+Defaults:
+
+```js
+// one copy in lib/credit-core.mjs, one inlined in lib/client.js — tests pin them bit-identical
+CREDIT_RATE_DEFAULTS = {
+  missPerMultiplierMillion: 13.5,  // credits / (multiplier × 1M tokens)
+  hitToMissRatio: 1,               // all three buckets priced alike
+  outToMissRatio: 1                // output share is tiny; 1 vs 4 differs by < 1%
+};
+```
+
+Meaning: multiplier 0.11 (the DeepSeek family) = **1.485 credits per million tokens**.
+Back-check: single session off by **+0.1%**, increments by −6.6% to −7.5% (upstream rounds
+each charge to two decimals).
+
+> The full evidence chain — including a wrong intermediate conclusion that was overturned,
+> and an unexplained 400 hidden requests — is in [docs/credit-notes.md](docs/credit-notes.md).
 
 ### Calibration: proving the estimate against a real balance
 
@@ -284,22 +308,30 @@ var PRICING = { "deepseek-flash": FLASH_PRICE, ... };
 // Search / Fetch per-request billing (units per successful request; ¥5/1000 = 500,000)
 var WEB_REQUEST_UNITS = 500000;
 var WEB_BILLING_EFFECTIVE_MS = Date.UTC(2026, 10, 1) - 8 * 3600000;  // Beijing 2026-11-01 00:00
+// WorkBuddy credit conversion (same values as lib/credit-core.mjs)
+var CREDIT_RATE_DEFAULTS = { missPerMultiplierMillion: 13.5, hitToMissRatio: 1, outToMissRatio: 1 };
 ```
 
 `lib/cost-core.mjs` contains the same constants — both copies must be updated together (`test/cost-core.test.mjs` will catch a mismatch). The same rule applies to the **credit conversion factor**: `CREDIT_RATE_DEFAULTS` in `lib/credit-core.mjs` must equal the constant in `lib/client.js`. Restart DSH Desktop to apply.
 
-**To recalibrate the credit factor** (new model family, or numbers not matching the balance):
+**To recalibrate the credit factor** (new model family, or the estimate no longer matches the balance):
 
 ```powershell
-# 1. Ask the host for one real credit figure: WorkBuddy's probe sends one 25k-token request
-$body = '{"modelIds":["deepseek-v4.1-flash"]}'
-Invoke-WebRequest "http://127.0.0.1:<port>/plugins/dsh-connect-workbuddy/probe?region=cn" `
-  -Method POST -Body $body -ContentType application/json -UseBasicParsing | Select-Object -Expand Content
-#    → {"results":[{"outcome":"ok","message":"credit 0.78"}]}    ← cache miss (first run)
-#    → {"results":[{"outcome":"ok","message":"credit 0.02"}]}    ← cache hit (run again)
+# Option 1 — single-session truth (most direct: paste the figure WorkBuddy shows you)
+node test/_calibrate-session.mjs <sessionId> <real credits>
 
-# 2. factor = credit / (multiplier × input tokens / 1e6)
-#    0.78 / (0.11 × 25023 / 1e6) ≈ 283.4  → becomes missPerMultiplierMillion
+# Option 2 — incremental calibration (controlled experiment: start → run a few turns → stop)
+node test/_incremental.mjs start
+#   … send a few messages …
+node test/_incremental.mjs stop
+```
+
+The incremental method is the reliable one: it uses the delta of `turnCredits` (the plugin's
+in-memory accumulator, cleared on host restart) as ground truth, reads the token delta from
+session logs over the same window, and divides them turn-for-turn.
+
+> The `/probe` route returns **401** as of 2026-12-14 (DSH added auth to plugin routes), so it
+> can no longer be used to sample a single `credit`.
 ```
 
 **Every November**, once the State Council publishes next year's holiday schedule, add the new year's holidays to `HOLIDAY_VALLEY` — otherwise Chinese public holidays in the new year get billed at peak prices (double, all day). When out of date, the panel shows "holiday table not covering this year".
@@ -355,5 +387,5 @@ test/               Four test groups + offline test bench + independent baseline
 docs/pricing-notes.md   Price & peak/off-peak verification notes (with credibility grading and sources)
 docs/host-api-notes.md  Host API research (ledger/routes/workspace attribution)
 docs/workspace-ui-notes.md  Workspace UI insertion-point research (anchors and fallback ladder)
-docs/credit-notes.md    WorkBuddy credit calibration evidence: probe measurements, factor derivation, calibration limits
+docs/credit-notes.md    WorkBuddy credit calibration evidence: four-sample derivation, same-price proof, calibration limits
 ```
